@@ -4,17 +4,30 @@ import {
   ArrowLeft, UserPlus, Briefcase, Clock, 
   Edit3, Trash2, X, Save, CreditCard,
   UserCheck, UserX, Image, Link2, Check,
-  Home, Users, Calculator, Settings 
+  Home, Users, Calculator, Settings, CalendarClock,
+  Ban, RotateCcw, ShieldAlert, CheckCircle2, AlertTriangle
 } from 'lucide-react';
 
-export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) {
+export default function AdminEmployees({ selectedBranch, onBack, onTabChange, onOpenSchedules }) {
   const [employees, setEmployees] = useState([]);
-  const [filterType, setFilterType] = useState('pending');
+  const [filterType, setFilterType] = useState('full_time'); // 'full_time' | 'part_time' | 'pending' | 'inactive'
   const [loading, setLoading] = useState(true);
   const [copiedLink, setCopiedLink] = useState(false);
   
   const [showModal, setShowModal] = useState(false);
   const [editingEmp, setEditingEmp] = useState(null);
+
+  // Toast แจ้งเตือน
+  const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
+
+  // Modal ยืนยันการเปลี่ยนสถานะ (ระงับสิทธิ์ / เปิดใช้งาน / ลบถาวร / ปฏิเสธ)
+  const [confirmAction, setConfirmAction] = useState(null);
+  const [isProcessingAction, setIsProcessingAction] = useState(false);
+
+  const showToast = (message, type = 'success') => {
+    setToast({ show: true, message, type });
+    setTimeout(() => setToast({ show: false, message: '', type: 'success' }), 3200);
+  };
   
   const emptyForm = {
     name: '',
@@ -22,9 +35,6 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) 
     position: 'พนักงานเสิร์ฟ',
     employment_type: 'full_time',
     salary_rate: '',
-    work_start: '16:00',
-    work_end: '00:00',
-    off_day: 'ไม่มีวันหยุด',
     late_penalty_rate: '0',
     bank_name: 'กสิกรไทย',
     bank_account_no: '',
@@ -68,7 +78,6 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) 
     }
   };
 
-  // คัดลอกลิงก์สมัครพนักงานเฉพาะสาขานี้
   const handleCopyInviteLink = () => {
     if (!selectedBranch?.id) return;
     const inviteUrl = `${window.location.origin}/?shop=${selectedBranch.id}`;
@@ -91,16 +100,13 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) 
       position: emp.position || 'พนักงานเสิร์ฟ',
       employment_type: emp.employment_type === 'part_time' ? 'part_time' : 'full_time',
       salary_rate: emp.salary_rate || '',
-      work_start: emp.work_start || '16:00',
-      work_end: emp.work_end || '00:00',
-      off_day: emp.off_day || 'ไม่มีวันหยุด',
       late_penalty_rate: emp.late_penalty_rate ?? '0',
       bank_name: emp.bank_name || 'กสิกรไทย',
       bank_account_no: emp.bank_account_no || '',
       bank_account_name: emp.bank_account_name || '',
       qr_code_url: emp.qr_code_url || '',
       avatar_url: emp.avatar_url || '',
-      status: 'approved'
+      status: emp.status === 'inactive' ? 'inactive' : 'approved'
     });
     setShowModal(true);
   };
@@ -119,41 +125,52 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) 
   const handleSave = async (e) => {
     e.preventDefault();
     if (!selectedBranch?.id) {
-      alert('ไม่พบข้อมูลสาขา กรุณารีเฟรชหน้าจอ');
+      showToast('ไม่พบข้อมูลสาขา กรุณารีเฟรชหน้าจอ', 'error');
       return;
     }
 
     setActiveShopId(selectedBranch.id);
 
     try {
-      const cleanPin = formData.pin_code.trim();
-
-      let pinCheckQuery = supabase
-        .from('users')
-        .select('id')
-        .eq('pin_code', cleanPin);
-
-      if (editingEmp?.id) {
-        pinCheckQuery = pinCheckQuery.neq('id', editingEmp.id);
+      const cleanPhone = formData.pin_code.replace(/\D/g, '');
+      if (cleanPhone.length < 9 || cleanPhone.length > 10) {
+        showToast('กรุณากรอกเบอร์โทรศัพท์ให้ถูกต้อง (9-10 หลัก)', 'error');
+        return;
       }
 
-      const { data: duplicateUsers, error: pinErr } = await pinCheckQuery;
+      let phoneCheckQuery = supabase
+        .from('users')
+        .select('id')
+        .eq('pin_code', cleanPhone);
+
+      if (editingEmp?.id) {
+        phoneCheckQuery = phoneCheckQuery.neq('id', editingEmp.id);
+      }
+
+      const { data: duplicateUsers, error: pinErr } = await phoneCheckQuery;
       if (pinErr) throw pinErr;
 
       if (duplicateUsers && duplicateUsers.length > 0) {
-        alert(`รหัส PIN "${cleanPin}" ถูกใช้งานในระบบแล้ว กรุณาตั้งรหัส 4 หลักอื่น`);
+        showToast(`เบอร์โทรศัพท์ "${cleanPhone}" ถูกใช้งานในระบบแล้ว`, 'error');
         return;
       }
 
       const payload = {
         ...formData,
-        pin_code: cleanPin,
+        pin_code: cleanPhone,
         salary_rate: parseFloat(formData.salary_rate) || 0,
         late_penalty_rate: parseFloat(formData.late_penalty_rate) || 0,
-        id_card_last4: cleanPin || '0000',
+        id_card_last4: cleanPhone.slice(-4) || '0000',
         shop_id: selectedBranch.id,
         role: 'employee',
-        status: 'approved'
+        status: editingEmp?.status === 'pending' ? 'approved' : (formData.status || 'approved'),
+        // หากเพิ่มพนักงานใหม่ ให้ใช้ค่าเริ่มต้นของร้าน (ถ้ามี)
+        ...(!editingEmp ? {
+          is_flexible_shift: selectedBranch?.default_flexible_shift !== false,
+          work_start: selectedBranch?.default_work_start || '16:00',
+          work_end: selectedBranch?.default_work_end || '00:00',
+          off_day: selectedBranch?.default_off_day || 'ไม่มีวันหยุด'
+        } : {})
       };
 
       if (editingEmp) {
@@ -163,105 +180,214 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) 
           .eq('id', editingEmp.id)
           .eq('shop_id', selectedBranch.id);
         if (error) throw error;
+        showToast(editingEmp.status === 'pending' ? 'อนุมัติพนักงานใหม่เรียบร้อย' : 'บันทึกข้อมูลพนักงานเรียบร้อย');
       } else {
         const { error } = await supabase
           .from('users')
           .insert([payload]);
         if (error) throw error;
+        showToast('เพิ่มพนักงานใหม่เรียบร้อย');
       }
 
       setShowModal(false);
       fetchEmployees();
     } catch (err) {
-      alert(`เกิดข้อผิดพลาดในการบันทึกข้อมูล: ${err.message}`);
+      showToast(`เกิดข้อผิดพลาด: ${err.message}`, 'error');
     }
   };
 
-  const handleReject = async (id, name) => {
-    if (!confirm(`คุณต้องการปฏิเสธคำขอลงทะเบียนของ "${name}" ใช่หรือไม่?`)) return;
-    try {
-      setActiveShopId(selectedBranch.id);
-      const { error } = await supabase
-        .from('users')
-        .update({ status: 'rejected' })
-        .eq('id', id)
-        .eq('shop_id', selectedBranch.id);
+  // ดำเนินการตามปุ่มยืนยันใน Modal (ระงับสิทธิ์ / เปิดใช้งานใหม่ / ปฏิเสธ / ลบถาวร)
+  const executeConfirmAction = async () => {
+    if (!confirmAction || !selectedBranch?.id) return;
+    setIsProcessingAction(true);
+    setActiveShopId(selectedBranch.id);
 
-      if (error) throw error;
+    try {
+      if (confirmAction.type === 'deactivate') {
+        const { error } = await supabase
+          .from('users')
+          .update({ status: 'inactive' })
+          .eq('id', confirmAction.id)
+          .eq('shop_id', selectedBranch.id);
+        if (error) throw error;
+        showToast(`ระงับสิทธิ์ "${confirmAction.name}" แล้ว (ประวัติเดิมยังอยู่ครบ)`);
+      } else if (confirmAction.type === 'reactivate') {
+        const { error } = await supabase
+          .from('users')
+          .update({ status: 'approved' })
+          .eq('id', confirmAction.id)
+          .eq('shop_id', selectedBranch.id);
+        if (error) throw error;
+        showToast(`เปิดใช้งาน "${confirmAction.name}" อีกครั้งเรียบร้อย`);
+      } else if (confirmAction.type === 'reject') {
+        const { error } = await supabase
+          .from('users')
+          .update({ status: 'rejected' })
+          .eq('id', confirmAction.id)
+          .eq('shop_id', selectedBranch.id);
+        if (error) throw error;
+        showToast(`ปฏิเสธคำขอของ "${confirmAction.name}" แล้ว`);
+      } else if (confirmAction.type === 'delete') {
+        const { error } = await supabase
+          .from('users')
+          .delete()
+          .eq('id', confirmAction.id)
+          .eq('shop_id', selectedBranch.id);
+        if (error) throw error;
+        showToast(`ลบข้อมูล "${confirmAction.name}" ออกจากระบบถาวรแล้ว`);
+      }
+
+      setConfirmAction(null);
       fetchEmployees();
     } catch (err) {
-      alert(`เกิดข้อผิดพลาดในการปฏิเสธคำขอ: ${err.message}`);
-    }
-  };
-
-  const handleDelete = async (id, name) => {
-    if (!confirm(`คุณต้องการลบพนักงาน "${name}" ออกจากระบบใช่หรือไม่?`)) return;
-    try {
-      setActiveShopId(selectedBranch.id);
-      const { error } = await supabase
-        .from('users')
-        .delete()
-        .eq('id', id)
-        .eq('shop_id', selectedBranch.id);
-
-      if (error) throw error;
-      fetchEmployees();
-    } catch (err) {
-      alert(`เกิดข้อผิดพลาดในการลบข้อมูล: ${err.message}`);
+      showToast(`เกิดข้อผิดพลาด: ${err.message}`, 'error');
+    } finally {
+      setIsProcessingAction(false);
     }
   };
 
   const pendingEmps = employees.filter(e => e.status === 'pending');
-  const fullTimeEmps = employees.filter(e => e.status !== 'pending' && (e.employment_type === 'full_time' || e.employment_type === 'monthly' || e.employment_type === 'daily'));
-  const partTimeEmps = employees.filter(e => e.status !== 'pending' && e.employment_type === 'part_time');
+  const inactiveEmps = employees.filter(e => e.status === 'inactive' || e.status === 'rejected');
+  const activeEmps = employees.filter(e => e.status === 'approved');
+  const fullTimeEmps = activeEmps.filter(e => e.employment_type === 'full_time' || e.employment_type === 'monthly' || e.employment_type === 'daily');
+  const partTimeEmps = activeEmps.filter(e => e.employment_type === 'part_time');
 
   const displayedEmps = 
     filterType === 'pending' ? pendingEmps :
+    filterType === 'inactive' ? inactiveEmps :
     filterType === 'full_time' ? fullTimeEmps : partTimeEmps;
 
   const isPartTime = formData.employment_type === 'part_time';
 
   return (
     <div className="min-h-screen w-full bg-gray-50 flex flex-col relative overflow-x-hidden">
-      
-      {/* ส่วนเนื้อหาหลัก สามารถ Scroll ได้ */}
-      <div className="flex-1 pb-24 w-full">
-        
-        {/* Header สีเขียวทรงโค้ง */}
-        <div className="bg-[#15803d] p-5 sm:p-6 text-white rounded-b-[32px] sm:rounded-b-[40px] shadow-md sticky top-0 z-20 w-full">
-          <div className="max-w-3xl mx-auto flex justify-between items-center">
-            <div className="flex items-center space-x-3">
+      {/* Toast Notification */}
+      {toast.show && (
+        <div
+          className={`fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl shadow-lg text-xs sm:text-sm font-bold flex items-center space-x-2 animate-in fade-in zoom-in duration-150 ${
+            toast.type === 'success' ? 'bg-emerald-800 text-white' : 'bg-red-600 text-white'
+          }`}
+        >
+          {toast.type === 'success' ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+          <span>{toast.message}</span>
+        </div>
+      )}
+
+      {/* MODAL ยืนยันการจัดการพนักงาน (พ้นสภาพ / เปิดใช้งาน / ลบถาวร) */}
+      {confirmAction && (
+        <div
+          onClick={() => !isProcessingAction && setConfirmAction(null)}
+          className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-in fade-in duration-150"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white w-full max-w-sm rounded-3xl p-6 shadow-2xl space-y-4 text-center"
+          >
+            <div
+              className={`w-12 h-12 rounded-2xl flex items-center justify-center mx-auto ${
+                confirmAction.type === 'reactivate'
+                  ? 'bg-emerald-100 text-[#15803d]'
+                  : confirmAction.type === 'deactivate'
+                  ? 'bg-amber-100 text-amber-700'
+                  : 'bg-red-100 text-red-600'
+              }`}
+            >
+              {confirmAction.type === 'reactivate' ? (
+                <RotateCcw size={24} />
+              ) : confirmAction.type === 'deactivate' ? (
+                <Ban size={24} />
+              ) : (
+                <ShieldAlert size={24} />
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <h3 className="font-extrabold text-gray-800 text-base">{confirmAction.title}</h3>
+              <p className="text-xs text-gray-500 leading-relaxed">{confirmAction.description}</p>
+            </div>
+
+            <div className="flex gap-2">
               <button
+                type="button"
+                disabled={isProcessingAction}
+                onClick={() => setConfirmAction(null)}
+                className="flex-1 py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-2xl text-xs cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                disabled={isProcessingAction}
+                onClick={executeConfirmAction}
+                className={`flex-1 py-2.5 text-white font-bold rounded-2xl text-xs shadow-sm cursor-pointer disabled:bg-gray-400 ${
+                  confirmAction.type === 'reactivate'
+                    ? 'bg-[#15803d] hover:bg-emerald-800'
+                    : confirmAction.type === 'deactivate'
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-red-600 hover:bg-red-700'
+                }`}
+              >
+                {isProcessingAction ? 'กำลังดำเนินการ...' : confirmAction.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="flex-1 pb-24 w-full">
+        {/* Header เต็มจอ 100% ไม่ซ้อนทับทุกขนาดหน้าจอ */}
+        <div className="bg-[#15803d] px-4 py-4 sm:px-6 sm:py-5 lg:px-8 text-white rounded-b-[28px] sm:rounded-b-[36px] shadow-md sticky top-0 z-20 w-full box-border">
+          <div className="w-full max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+            {/* ฝั่งซ้าย: ปุ่มย้อนกลับ + ชื่อหน้า & ชื่อร้าน */}
+            <div className="flex items-center space-x-3 min-w-0 flex-1 text-left">
+              <button
+                type="button"
                 onClick={onBack}
-                className="w-10 h-10 bg-white/10 hover:bg-white/20 rounded-2xl flex items-center justify-center transition backdrop-blur-sm cursor-pointer"
+                className="w-10 h-10 bg-white/15 hover:bg-white/25 rounded-2xl flex items-center justify-center transition cursor-pointer shrink-0"
               >
                 <ArrowLeft size={20} />
               </button>
-              <div>
-                <h1 className="font-extrabold text-base sm:text-lg leading-tight">จัดการพนักงาน</h1>
-                <p className="text-[11px] sm:text-xs text-emerald-100 font-light">
-                  ชื่อร้าน: {selectedBranch?.shop_name || 'สาขาหลัก'}
+
+              <div className="min-w-0 flex-1 text-left">
+                <h1 className="font-extrabold text-base sm:text-lg lg:text-xl leading-snug text-white whitespace-nowrap text-left">
+                  จัดการพนักงาน
+                </h1>
+                <p className="text-xs text-emerald-100 font-light truncate mt-0.5 text-left">
+                  ร้าน : {selectedBranch?.shop_name || 'สาขาหลัก'}
                 </p>
               </div>
             </div>
 
-            <button
-              onClick={handleOpenAddModal}
-              className="bg-white text-[#15803d] hover:bg-emerald-50 text-xs sm:text-sm font-bold px-3.5 py-2 sm:py-2.5 rounded-2xl flex items-center space-x-1.5 shadow-md transition active:scale-95 cursor-pointer"
-            >
-              <UserPlus size={16} />
-              <span>เพิ่มพนักงาน</span>
-            </button>
+            {/* ฝั่งขวา / แถวล่างบนมือถือ: ปุ่มตั้งค่ากะงาน & เพิ่มพนักงาน */}
+            <div className="flex items-center gap-2 w-full sm:w-auto justify-end shrink-0">
+              {onOpenSchedules && (
+                <button
+                  type="button"
+                  onClick={onOpenSchedules}
+                  className="flex-1 sm:flex-initial bg-emerald-900/60 hover:bg-emerald-900/80 text-white border border-white/30 text-xs sm:text-sm font-bold px-3.5 py-2.5 rounded-2xl flex items-center justify-center space-x-1.5 transition active:scale-95 cursor-pointer whitespace-nowrap"
+                >
+                  <CalendarClock size={15} className="shrink-0" />
+                  <span>ตั้งค่ากะงาน</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleOpenAddModal}
+                className="flex-1 sm:flex-initial bg-white text-[#15803d] hover:bg-emerald-50 text-xs sm:text-sm font-bold px-3.5 py-2.5 rounded-2xl flex items-center justify-center space-x-1.5 shadow-md transition active:scale-95 cursor-pointer whitespace-nowrap"
+              >
+                <UserPlus size={16} className="shrink-0" />
+                <span>เพิ่มพนักงาน</span>
+              </button>
+            </div>
           </div>
         </div>
 
-        {/* รายชื่อพนักงาน และ ฟิลเตอร์ */}
-        <div className="max-w-3xl mx-auto p-4 sm:p-6 space-y-4">
-          
-          {/* แถบคัดลอกลิงก์สมัครพนักงานเฉพาะสาขา */}
+        {/* รายชื่อพนักงาน และ ฟิลเตอร์ (เต็มพื้นที่ Responsive) */}
+        <div className="w-full max-w-7xl mx-auto p-4 sm:p-6 lg:p-8 space-y-4">
           {selectedBranch?.id && (
-            <div className="bg-emerald-50/90 border border-emerald-200 rounded-2xl p-3.5 flex items-center justify-between gap-3 shadow-sm">
-              <div className="min-w-0">
+            <div className="bg-emerald-50/90 border border-emerald-200 rounded-2xl p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+              <div className="min-w-0 text-left">
                 <p className="text-xs sm:text-sm font-bold text-emerald-900">
                   ลิงก์ลงทะเบียนพนักงานใหม่
                 </p>
@@ -272,7 +398,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) 
               <button
                 type="button"
                 onClick={handleCopyInviteLink}
-                className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 shrink-0 transition active:scale-95 cursor-pointer shadow-sm ${
+                className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 shrink-0 transition active:scale-95 cursor-pointer shadow-sm ${
                   copiedLink
                     ? 'bg-emerald-700 text-white'
                     : 'bg-[#15803d] hover:bg-emerald-800 text-white'
@@ -284,47 +410,57 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) 
             </div>
           )}
 
-          {/* Filter Tabs 3 หมวด */}
-          <div className="grid grid-cols-3 gap-1.5 bg-white p-1.5 rounded-2xl border border-gray-100 shadow-sm text-center">
-            <button
-              onClick={() => setFilterType('pending')}
-              className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer ${
-                filterType === 'pending'
-                  ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                  : 'text-gray-400 hover:text-gray-600'
-              }`}
-            >
-              <Clock size={14} />
-              <span>รออนุมัติ ({pendingEmps.length})</span>
-            </button>
-
+          {/* Filter Tabs (4 หมวด: ประจำ / พาร์ทไทม์ / รออนุมัติ / พ้นสภาพ) */}
+          <div className="grid grid-cols-4 gap-1.5 bg-white p-1.5 rounded-2xl border border-gray-100 shadow-sm text-center">
             <button
               onClick={() => setFilterType('full_time')}
-              className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer ${
+              className={`py-2.5 px-1.5 rounded-xl text-[11px] sm:text-xs lg:text-sm font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer ${
                 filterType === 'full_time'
                   ? 'bg-emerald-50 text-[#15803d] border border-emerald-200'
                   : 'text-gray-400 hover:text-gray-600'
               }`}
             >
-              <Briefcase size={14} />
-              <span>ประจำ ({fullTimeEmps.length})</span>
+              <Briefcase size={14} className="shrink-0 hidden sm:inline" />
+              <span className="truncate">ประจำ ({fullTimeEmps.length})</span>
             </button>
 
             <button
               onClick={() => setFilterType('part_time')}
-              className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer ${
+              className={`py-2.5 px-1.5 rounded-xl text-[11px] sm:text-xs lg:text-sm font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer ${
                 filterType === 'part_time'
                   ? 'bg-emerald-50 text-[#15803d] border border-emerald-200'
                   : 'text-gray-400 hover:text-gray-600'
               }`}
             >
-              <Clock size={14} />
-              <span>พาร์ทไทม์ ({partTimeEmps.length})</span>
+              <Clock size={14} className="shrink-0 hidden sm:inline" />
+              <span className="truncate">พาร์ทไทม์ ({partTimeEmps.length})</span>
+            </button>
+
+            <button
+              onClick={() => setFilterType('pending')}
+              className={`py-2.5 px-1.5 rounded-xl text-[11px] sm:text-xs lg:text-sm font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer ${
+                filterType === 'pending'
+                  ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                  : 'text-gray-400 hover:text-gray-600'
+              }`}
+            >
+              <span className="truncate">รออนุมัติ ({pendingEmps.length})</span>
+            </button>
+
+            <button
+              onClick={() => setFilterType('inactive')}
+              className={`py-2.5 px-1.5 rounded-xl text-[11px] sm:text-xs lg:text-sm font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer ${
+                filterType === 'inactive'
+                  ? 'bg-gray-200 text-gray-800 border border-gray-300'
+                  : 'text-gray-400 hover:text-gray-600'
+              }`}
+            >
+              <span className="truncate">พ้นสภาพ ({inactiveEmps.length})</span>
             </button>
           </div>
 
-          {/* การ์ดรายการพนักงาน */}
-          <div className="space-y-3 pt-1">
+          {/* การ์ดรายการพนักงาน (1 คอลัมน์บนมือถือ / 2 คอลัมน์บนแท็บเล็ตและคอม) */}
+          <div className="pt-1">
             {loading ? (
               <div className="text-center py-12 text-xs sm:text-sm text-gray-400">กำลังโหลดข้อมูล...</div>
             ) : displayedEmps.length === 0 ? (
@@ -332,111 +468,183 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) 
                 ไม่พบรายชื่อพนักงานในหมวดนี้
               </div>
             ) : (
-              displayedEmps.map((emp) => (
-                <div
-                  key={emp.id}
-                  className={`bg-white rounded-3xl p-4 sm:p-5 shadow-sm border transition relative overflow-hidden space-y-3 ${
-                    emp.status === 'pending' ? 'border-amber-300 ring-1 ring-amber-300/40' : 'border-gray-100'
-                  }`}
-                >
-                  <div className="flex justify-between items-start">
-                    <div className="flex items-center space-x-3.5">
-                      <div className="w-12 h-12 sm:w-14 sm:h-14 bg-gray-100 text-gray-400 rounded-full flex items-center justify-center font-bold text-base sm:text-lg border overflow-hidden shrink-0">
-                        {emp.avatar_url ? (
-                          <img src={emp.avatar_url} alt={emp.name} className="w-full h-full object-cover" />
-                        ) : (
-                          <span>{emp.name ? emp.name.charAt(0) : 'U'}</span>
-                        )}
-                      </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 sm:gap-4">
+                {displayedEmps.map((emp) => {
+                  const isInactive = emp.status === 'inactive' || emp.status === 'rejected';
+                  return (
+                    <div
+                      key={emp.id}
+                      className={`bg-white rounded-3xl p-4 sm:p-5 shadow-sm border transition relative overflow-hidden flex flex-col justify-between space-y-3 text-left ${
+                        emp.status === 'pending'
+                          ? 'border-amber-300 ring-1 ring-amber-300/40'
+                          : isInactive
+                          ? 'border-gray-200 opacity-85'
+                          : 'border-gray-100'
+                      }`}
+                    >
+                      <div className="flex justify-between items-start gap-2">
+                        <div className="flex items-center space-x-3.5 min-w-0">
+                          <div className="w-12 h-12 sm:w-14 sm:h-14 bg-gray-100 text-gray-400 rounded-full flex items-center justify-center font-bold text-base sm:text-lg border overflow-hidden shrink-0">
+                            {emp.avatar_url ? (
+                              <img src={emp.avatar_url} alt={emp.name} className="w-full h-full object-cover" />
+                            ) : (
+                              <span>{emp.name ? emp.name.charAt(0) : 'U'}</span>
+                            )}
+                          </div>
 
-                      <div className="space-y-1">
-                        <div className="flex items-center space-x-2">
-                          <h3 className="font-bold text-gray-800 text-sm sm:text-base leading-none">{emp.name}</h3>
-                          <span className="text-[10px] sm:text-xs font-mono text-gray-400 bg-gray-100 px-2 py-0.5 rounded-md">
-                            #{emp.pin_code || '----'}
-                          </span>
+                          <div className="space-y-1 min-w-0 text-left">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <h3 className="font-bold text-gray-800 text-sm sm:text-base leading-none truncate">
+                                {emp.name}
+                              </h3>
+                              <span className="text-[10px] sm:text-xs font-mono text-gray-500 bg-gray-100 px-2 py-0.5 rounded-md">
+                                {emp.pin_code || '-'}
+                              </span>
+                              {isInactive && (
+                                <span className="text-[10px] font-bold text-gray-600 bg-gray-200 px-2 py-0.5 rounded-md">
+                                  พ้นสภาพ/ระงับสิทธิ์
+                                </span>
+                              )}
+                            </div>
+
+                            <p className="text-xs sm:text-sm font-bold text-emerald-600">
+                              {emp.position || 'พนักงานเสิร์ฟ'}
+                            </p>
+
+                            {emp.status !== 'pending' && (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                <span className="text-[10px] sm:text-xs font-bold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-lg">
+                                  ฿{emp.salary_rate} /{emp.employment_type === 'part_time' ? 'ชม.' : 'วัน'}
+                                </span>
+
+                                {Number(emp.late_penalty_rate) > 0 && (
+                                  <span className="text-[10px] sm:text-xs font-medium text-amber-700 bg-amber-50 px-2 py-0.5 rounded-lg">
+                                    หักสาย ฿{emp.late_penalty_rate}/นาที
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         </div>
 
-                        <p className="text-xs sm:text-sm font-bold text-emerald-600">
-                          {emp.position || 'พนักงานเสิร์ฟ'}
-                        </p>
-
                         {emp.status !== 'pending' && (
-                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                            <span className="text-[10px] sm:text-xs font-bold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-lg">
-                              ฿{emp.salary_rate} /{emp.employment_type === 'part_time' ? 'ชม.' : 'วัน'}
-                            </span>
+                          <div className="flex items-center space-x-1.5 shrink-0">
+                            <button
+                              onClick={() => handleOpenEditModal(emp)}
+                              title="แก้ไขข้อมูล / เปลี่ยนเบอร์เข้าระบบ"
+                              className="w-9 h-9 bg-emerald-50 hover:bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center transition cursor-pointer"
+                            >
+                              <Edit3 size={15} />
+                            </button>
 
-                            <span className="text-[10px] sm:text-xs font-medium text-gray-600 bg-gray-100 px-2.5 py-0.5 rounded-lg">
-                              กะ {emp.work_start || '16:00'} - {emp.work_end || '00:00'} น.
-                            </span>
+                            {isInactive ? (
+                              <button
+                                onClick={() =>
+                                  setConfirmAction({
+                                    type: 'reactivate',
+                                    id: emp.id,
+                                    name: emp.name,
+                                    title: `เปิดใช้งาน "${emp.name}" อีกครั้ง?`,
+                                    description: 'พนักงานจะสามารถใช้เบอร์โทรศัพท์ล็อกอินเข้าแอปและลงเวลาทำงานได้ตามปกติ',
+                                    confirmLabel: 'เปิดใช้งานอีกครั้ง'
+                                  })
+                                }
+                                title="เปิดใช้งานพนักงานอีกครั้ง"
+                                className="w-9 h-9 bg-blue-50 hover:bg-blue-100 text-blue-600 rounded-full flex items-center justify-center transition cursor-pointer"
+                              >
+                                <RotateCcw size={15} />
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() =>
+                                  setConfirmAction({
+                                    type: 'deactivate',
+                                    id: emp.id,
+                                    name: emp.name,
+                                    title: `ปรับสถานะ "${emp.name}" เป็นพ้นสภาพ?`,
+                                    description: 'พนักงานจะไม่สามารถล็อกอินเข้าใช้งานได้อีก แต่ประวัติลงเวลาและสลิปเงินเดือนเก่าจะยังคงอยู่ครบ',
+                                    confirmLabel: 'ยืนยันพ้นสภาพ'
+                                  })
+                                }
+                                title="ระงับสิทธิ์ / พ้นสภาพ (เก็บประวัติเดิมไว้)"
+                                className="w-9 h-9 bg-amber-50 hover:bg-amber-100 text-amber-600 rounded-full flex items-center justify-center transition cursor-pointer"
+                              >
+                                <Ban size={15} />
+                              </button>
+                            )}
+
+                            <button
+                              onClick={() =>
+                                setConfirmAction({
+                                  type: 'delete',
+                                  id: emp.id,
+                                  name: emp.name,
+                                  title: `ลบ "${emp.name}" ถาวรออกจากระบบ?`,
+                                  description: 'คำเตือน: ประวัติลงเวลา ตารางกะ ใบลา และสลิปเงินเดือนทั้งหมดของพนักงานคนนี้จะถูกลบถาวร (หากพนักงานลาออก แนะนำให้ใช้ปุ่มพ้นสภาพแทน)',
+                                  confirmLabel: 'ลบข้อมูลถาวร'
+                                })
+                              }
+                              title="ลบข้อมูลพนักงานถาวร"
+                              className="w-9 h-9 bg-red-50 hover:bg-red-100 text-red-500 rounded-full flex items-center justify-center transition cursor-pointer"
+                            >
+                              <Trash2 size={15} />
+                            </button>
                           </div>
                         )}
                       </div>
+
+                      {emp.bank_name && (
+                        <div className="bg-gray-50 p-2.5 sm:p-3 rounded-2xl border border-gray-100 text-[11px] sm:text-xs text-gray-600 flex justify-between items-center">
+                          <span>รับเงินผ่าน: <strong className="font-bold text-emerald-800">{emp.bank_name}</strong></span>
+                          <span className="font-mono text-gray-500">{emp.bank_account_no}</span>
+                        </div>
+                      )}
+
+                      {emp.status === 'pending' && (
+                        <div className="grid grid-cols-2 gap-2 pt-1 border-t border-gray-100">
+                          <button
+                            onClick={() =>
+                              setConfirmAction({
+                                type: 'reject',
+                                id: emp.id,
+                                name: emp.name,
+                                title: `ปฏิเสธคำขอลงทะเบียน?`,
+                                description: `คุณต้องการปฏิเสธคำขอของ "${emp.name}" ใช่หรือไม่?`,
+                                confirmLabel: 'ปฏิเสธคำขอ'
+                              })
+                            }
+                            className="py-2.5 bg-red-50 hover:bg-red-100 text-red-600 font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1 border border-red-200 transition cursor-pointer"
+                          >
+                            <UserX size={15} />
+                            <span>ปฏิเสธคำขอ</span>
+                          </button>
+
+                          <button
+                            onClick={() => handleOpenEditModal(emp)}
+                            className="py-2.5 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1 shadow-md transition active:scale-95 cursor-pointer"
+                          >
+                            <UserCheck size={15} />
+                            <span>ตรวจข้อมูล & อนุมัติ</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
-
-                    {emp.status !== 'pending' && (
-                      <div className="flex items-center space-x-1.5">
-                        <button
-                          onClick={() => handleOpenEditModal(emp)}
-                          className="w-9 h-9 sm:w-10 sm:h-10 bg-emerald-50 hover:bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center transition cursor-pointer"
-                        >
-                          <Edit3 size={16} />
-                        </button>
-
-                        <button
-                          onClick={() => handleDelete(emp.id, emp.name)}
-                          className="w-9 h-9 sm:w-10 sm:h-10 bg-red-50 hover:bg-red-100 text-red-500 rounded-full flex items-center justify-center transition cursor-pointer"
-                        >
-                          <Trash2 size={16} />
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* ข้อมูลบัญชีธนาคาร */}
-                  {emp.bank_name && (
-                    <div className="bg-gray-50 p-2.5 sm:p-3 rounded-2xl border border-gray-100 text-[11px] sm:text-xs text-gray-600 flex justify-between items-center">
-                      <span>รับเงินผ่าน: <strong className="font-bold text-emerald-800">{emp.bank_name}</strong></span>
-                      <span className="font-mono text-gray-500">{emp.bank_account_no}</span>
-                    </div>
-                  )}
-
-                  {/* ปุ่มอนุมัติสำหรับคำขอใหม่ (Pending) */}
-                  {emp.status === 'pending' && (
-                    <div className="grid grid-cols-2 gap-2 pt-1 border-t border-gray-100">
-                      <button
-                        onClick={() => handleReject(emp.id, emp.name)}
-                        className="py-2.5 bg-red-50 hover:bg-red-100 text-red-600 font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1 border border-red-200 transition cursor-pointer"
-                      >
-                        <UserX size={15} />
-                        <span>ปฏิเสธคำขอ</span>
-                      </button>
-
-                      <button
-                        onClick={() => handleOpenEditModal(emp)}
-                        className="py-2.5 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1 shadow-md transition active:scale-95 cursor-pointer"
-                      >
-                        <UserCheck size={15} />
-                        <span>ตรวจข้อมูล & อนุมัติ</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              ))
+                  );
+                })}
+              </div>
             )}
           </div>
         </div>
       </div>
 
-      {/* POPUP MODAL (อนุมัติ / แก้ไข) */}
+      {/* POPUP MODAL (อนุมัติ / แก้ไขข้อมูลพนักงาน) */}
       {showModal && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200">
-          <div className="bg-white w-full max-w-md rounded-t-[32px] sm:rounded-[32px] shadow-2xl flex flex-col max-h-[85vh] sm:max-h-[90vh] overflow-hidden">
+          <div className="bg-white w-full max-w-md rounded-t-[32px] sm:rounded-[32px] shadow-2xl flex flex-col max-h-[88vh] sm:max-h-[90vh] overflow-hidden text-left">
             
             <div className="p-4 px-5 border-b flex justify-between items-center bg-white shrink-0">
               <h3 className="font-bold text-gray-800 text-base">
-                {editingEmp?.status === 'pending' ? 'ตั้งค่า & อนุมัติพนักงานใหม่' : editingEmp ? 'แก้ไขข้อมูลพนักงาน' : 'เพิ่มพนักงานใหม่'}
+                {editingEmp?.status === 'pending' ? 'ตรวจข้อมูล & อนุมัติพนักงานใหม่' : editingEmp ? 'แก้ไขข้อมูลพนักงาน' : 'เพิ่มพนักงานใหม่'}
               </h3>
               <button
                 onClick={() => setShowModal(false)}
@@ -446,7 +654,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) 
               </button>
             </div>
 
-            <form id="emp-form" onSubmit={handleSave} className="p-4 sm:p-5 overflow-y-auto space-y-3.5 text-xs sm:text-sm flex-1">
+            <form id="emp-form" onSubmit={handleSave} className="p-4 sm:p-5 overflow-y-auto space-y-3.5 text-xs sm:text-sm flex-1 text-left">
               
               {/* รูปโปรไฟล์ */}
               <div>
@@ -480,16 +688,17 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) 
                 />
               </div>
 
-              {/* PIN & ตำแหน่งงาน */}
+              {/* เบอร์โทรศัพท์ & ตำแหน่งงาน */}
               <div className="grid grid-cols-2 gap-2 sm:gap-2.5">
                 <div className="min-w-0">
-                  <label className="font-bold text-gray-700 block mb-1 truncate text-xs sm:text-sm">รหัส PIN (4 หลัก)</label>
+                  <label className="font-bold text-gray-700 block mb-1 truncate text-xs sm:text-sm">เบอร์โทรศัพท์ (ใช้เข้าระบบ)</label>
                   <input
-                    type="text"
-                    maxLength={4}
+                    type="tel"
+                    inputMode="numeric"
+                    maxLength={10}
                     value={formData.pin_code}
-                    onChange={(e) => setFormData({ ...formData, pin_code: e.target.value })}
-                    placeholder="1234"
+                    onChange={(e) => setFormData({ ...formData, pin_code: e.target.value.replace(/\D/g, '') })}
+                    placeholder="08XXXXXXXX"
                     className="w-full min-w-0 p-2.5 border rounded-xl bg-gray-50 text-center font-mono focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm font-bold"
                     required
                   />
@@ -506,7 +715,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) 
                 </div>
               </div>
 
-              {/* ประเภทการจ้าง & อัตราค่าจ้าง (แยกหน่วย บาท/วัน กับ บาท/ชม. ชัดเจน) */}
+              {/* ประเภทการจ้าง & อัตราค่าจ้าง */}
               <div
                 className={`grid grid-cols-2 gap-2 p-3 rounded-2xl border w-full box-border transition-colors ${
                   isPartTime
@@ -550,7 +759,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) 
                       step="any"
                       value={formData.salary_rate}
                       onChange={(e) => setFormData({ ...formData, salary_rate: e.target.value })}
-                      placeholder={isPartTime ? '50' : '400'}
+                      placeholder={isPartTime ? 'เช่น 45' : 'เช่น 350'}
                       className={`w-full min-w-0 block pl-2.5 pr-14 py-2 border rounded-xl bg-white font-mono focus:outline-none text-xs font-bold box-border ${
                         isPartTime
                           ? 'border-blue-200 focus:border-blue-600 text-blue-900'
@@ -571,60 +780,17 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange }) 
                 </div>
               </div>
 
-              {/* เวลาเข้างาน & เวลาออกงาน */}
-              <div className="grid grid-cols-2 gap-2 w-full">
-                <div className="min-w-0 overflow-hidden">
-                  <label className="font-bold text-gray-700 block mb-1 truncate text-xs">เวลาเข้างาน (กะ)</label>
-                  <input
-                    type="time"
-                    value={formData.work_start}
-                    onChange={(e) => setFormData({ ...formData, work_start: e.target.value })}
-                    className="w-full min-w-0 block px-2 py-2 border rounded-xl bg-gray-50 text-center font-mono focus:bg-white focus:outline-none focus:border-emerald-600 text-xs box-border"
-                    required
-                  />
-                </div>
-                <div className="min-w-0 overflow-hidden">
-                  <label className="font-bold text-gray-700 block mb-1 truncate text-xs">เวลาออกงาน (กะ)</label>
-                  <input
-                    type="time"
-                    value={formData.work_end}
-                    onChange={(e) => setFormData({ ...formData, work_end: e.target.value })}
-                    className="w-full min-w-0 block px-2 py-2 border rounded-xl bg-gray-50 text-center font-mono focus:bg-white focus:outline-none focus:border-emerald-600 text-xs box-border"
-                    required
-                  />
-                </div>
-              </div>
-
-              {/* วันหยุดประจำสัปดาห์ & หักมาสาย */}
-              <div className="grid grid-cols-2 gap-2 sm:gap-2.5">
-                <div className="min-w-0">
-                  <label className="font-bold text-gray-700 block mb-1 truncate text-xs sm:text-sm">วันหยุดประจำสัปดาห์</label>
-                  <select
-                    value={formData.off_day}
-                    onChange={(e) => setFormData({ ...formData, off_day: e.target.value })}
-                    className="w-full min-w-0 p-2.5 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-medium text-xs sm:text-sm cursor-pointer"
-                  >
-                    <option value="ไม่มีวันหยุด">ไม่มีวันหยุด</option>
-                    <option value="จันทร์">จันทร์</option>
-                    <option value="อังคาร">อังคาร</option>
-                    <option value="พุธ">พุธ</option>
-                    <option value="พฤหัสบดี">พฤหัสบดี</option>
-                    <option value="ศุกร์">ศุกร์</option>
-                    <option value="เสาร์">เสาร์</option>
-                    <option value="อาทิตย์">อาทิตย์</option>
-                  </select>
-                </div>
-                <div className="min-w-0">
-                  <label className="font-bold text-gray-700 block mb-1 truncate text-xs sm:text-sm">หักมาสาย (บาท/นาที)</label>
-                  <input
-                    type="number"
-                    step="any"
-                    value={formData.late_penalty_rate}
-                    onChange={(e) => setFormData({ ...formData, late_penalty_rate: e.target.value })}
-                    placeholder="1"
-                    className="w-full min-w-0 p-2.5 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm font-mono"
-                  />
-                </div>
+              {/* หักมาสาย */}
+              <div>
+                <label className="font-bold text-gray-700 block mb-1 truncate text-xs sm:text-sm">หักมาสาย (บาท/นาที)</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={formData.late_penalty_rate}
+                  onChange={(e) => setFormData({ ...formData, late_penalty_rate: e.target.value })}
+                  placeholder="0"
+                  className="w-full min-w-0 p-2.5 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm font-mono"
+                />
               </div>
 
               {/* ข้อมูลธนาคาร */}

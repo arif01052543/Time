@@ -21,7 +21,10 @@ export default function App() {
   const [viewState, setViewState] = useState(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('super') === '1') return 'super-admin';
-    return params.get('shop') ? 'employee-register' : 'employee-login';
+    if (params.get('shop')) return 'employee-register';
+    // หากเจ้าของร้านเคยเปิด Auto-Login ไว้ ให้เปิดหน้า admin-login เพื่อตรวจ Session ทันที
+    if (localStorage.getItem('timetrack_admin_auto_login')) return 'admin-login';
+    return 'employee-login';
   });
 
   // State สำหรับตรวจสอบการระงับการใช้งาน (Soft Lock)
@@ -81,6 +84,10 @@ export default function App() {
   };
 
   const handleFullLogout = () => {
+    // ล้างค่า Auto-login ของทั้งพนักงานและแอดมินเมื่อกดปุ่มออกจากระบบ
+    localStorage.removeItem('timetrack_emp_auto_login');
+    localStorage.removeItem('timetrack_admin_auto_login');
+
     setCurrentUser(null);
     setSelectedBranch(null);
     setSuspendedShop(null);
@@ -179,7 +186,10 @@ export default function App() {
           if (user?.shop_id) setActiveShopId(user.shop_id);
           setViewState('branch-select');
         }}
-        onSwitchToEmployee={() => setViewState('employee-login')}
+        onSwitchToEmployee={() => {
+          localStorage.removeItem('timetrack_admin_auto_login');
+          setViewState('employee-login');
+        }}
       />
     );
   }
@@ -236,7 +246,10 @@ export default function App() {
         if (user?.shop_id) setActiveShopId(user.shop_id);
         setViewState('employee-dashboard');
       }}
-      onSwitchToAdmin={() => setViewState('admin-login')}
+      onSwitchToAdmin={() => {
+        localStorage.removeItem('timetrack_emp_auto_login');
+        setViewState('admin-login');
+      }}
     />
   );
 }

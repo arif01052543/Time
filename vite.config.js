@@ -1,5 +1,5 @@
 import { defineConfig } from 'vite';
-import react from '@vitejs/plugin-react'; // เปลี่ยนจาก . เป็น /
+import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig({
@@ -7,6 +7,11 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
+      workbox: {
+        cleanupOutdatedCaches: true, // ล้างแคชเวอร์ชันเก่าทิ้งอัตโนมัติ
+        skipWaiting: true,           // ข้ามการรอปิดแอป ติดตั้งเวอร์ชันใหม่ทันที
+        clientsClaim: true,          // ควบคุมหน้าจอที่เปิดอยู่ทันทีหลังอัปเดต
+      },
       manifest: {
         name: 'Time Track',
         short_name: 'TimeTrack',

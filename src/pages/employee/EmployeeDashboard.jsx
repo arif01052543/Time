@@ -2,21 +2,37 @@ import React, { useState, useEffect } from 'react';
 import { supabase } from '../../services/supabaseClient';
 import EmployeePayroll from './EmployeePayroll';
 import EmployeeProfile from './EmployeeProfile';
-import { 
-  Clock, LogOut, MapPin, FileText, Banknote, 
-  Home, Wallet, User, CheckCircle2, ArrowRight, ArrowLeft,
-  Store, XCircle, AlertCircle, Coffee
-} from 'lucide-react';
+import { Home, Wallet, User } from 'lucide-react';
+
+import EmployeeHomeTab from './dashboard/EmployeeHomeTab';
+import EmployeeScheduleModal from './dashboard/EmployeeScheduleModal';
+import EmployeeActionModals from './dashboard/EmployeeActionModals';
+import CheckInCameraModal from './dashboard/CheckInCameraModal';
+import { toLocalDateStr } from '../admin/payroll/payrollHelpers';
 
 export default function EmployeeDashboard({ currentUser, onLogout }) {
   const [activeTab, setActiveTab] = useState('home');
   const [currentTime, setCurrentTime] = useState(new Date());
   const [todayEntry, setTodayEntry] = useState(null);
   const [shopInfo, setShopInfo] = useState(currentUser?.shops || null);
+  const [userProfile, setUserProfile] = useState(currentUser);
   const [loading, setLoading] = useState(false);
   const [distance, setDistance] = useState(null);
   const [isInRange, setIsInRange] = useState(false);
   const [locationStatus, setLocationStatus] = useState('กำลังตรวจสอบตำแหน่ง GPS...');
+
+  // ข้อมูลตารางกะของพนักงาน
+  const [todaySchedule, setTodaySchedule] = useState(null);
+  const [monthSchedules, setMonthSchedules] = useState([]);
+  const [coworkers, setCoworkers] = useState([]);
+  const [myTransfers, setMyTransfers] = useState([]);
+
+  // ข้อมูลประวัติการลา & การขอเบิกเงินของพนักงาน
+  const [myLeaves, setMyLeaves] = useState([]);
+  const [myAdvances, setMyAdvances] = useState([]);
+
+  // สถานะป้องกันการกดปุ่มส่งคำขอซ้ำ (ใบลา / เบิกเงิน)
+  const [submittingRequest, setSubmittingRequest] = useState(false);
 
   // Custom Alert Modal State
   const [alertModal, setAlertModal] = useState({
@@ -26,84 +42,276 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
     message: ''
   });
 
-  // Modal State ใบลา & เบิกเงิน
-  const [showLeaveModal, setShowLeaveModal] = useState(false);
-  const [showAdvanceModal, setShowAdvanceModal] = useState(false);
+  const getLocalTodayStr = () => {
+    const now = new Date();
+    const offset = now.getTimezoneOffset() * 60000;
+    return new Date(now.getTime() - offset).toISOString().split('T')[0];
+  };
 
-  // ฟอร์มใบลา
+  const todayDateStr = getLocalTodayStr();
+
+  // Modal States
+  const [showAttendanceModal, setShowAttendanceModal] = useState(false);
+  const [selectedAttendanceMonth, setSelectedAttendanceMonth] = useState(todayDateStr.slice(0, 7));
+  const [attendanceHistory, setAttendanceHistory] = useState([]);
+  const [attendanceSchedulesMap, setAttendanceSchedulesMap] = useState({});
+  const [loadingAttendanceHistory, setLoadingAttendanceHistory] = useState(false);
+
+  const [showLeaveModal, setShowLeaveModal] = useState(false);
+  const [leaveModalTab, setLeaveModalTab] = useState('form');
+  const [selectedLeaveMonth, setSelectedLeaveMonth] = useState(todayDateStr.slice(0, 7));
+
+  const [showAdvanceModal, setShowAdvanceModal] = useState(false);
+  const [advanceModalTab, setAdvanceModalTab] = useState('form');
+  const [selectedAdvanceMonth, setSelectedAdvanceMonth] = useState(todayDateStr.slice(0, 7));
+
+  const [showScheduleModal, setShowScheduleModal] = useState(false);
+  const [scheduleModalTab, setScheduleModalTab] = useState('calendar');
+
+  // Camera Modal State
+  const [showCameraModal, setShowCameraModal] = useState(false);
+
   const [leaveForm, setLeaveForm] = useState({
     leave_type: 'ลากิจ',
-    start_date: new Date().toISOString().split('T')[0],
-    end_date: new Date().toISOString().split('T')[0],
+    start_date: todayDateStr,
+    end_date: todayDateStr,
     reason: ''
   });
 
-  // ฟอร์มขอเบิกเงิน
   const [advanceForm, setAdvanceForm] = useState({
     amount: '',
     reason: ''
   });
 
-  // ดึงข้อมูลร้านค้าจริงล่าสุดจากฐานข้อมูล (ชื่อร้าน, พิกัด GPS, รัศมี, วันหยุด)
+  const [swapForm, setSwapForm] = useState({
+    transfer_type: 'transfer',
+    target_employee_id: '',
+    source_date: todayDateStr,
+    reason: ''
+  });
+  const [submittingSwap, setSubmittingSwap] = useState(false);
+
+  // ดึงประวัติการลงเวลาของพนักงานตามเดือนที่เลือก
+  const fetchEmployeeAttendanceHistory = async (monthStr) => {
+    if (!currentUser?.id || !monthStr) return;
+    setLoadingAttendanceHistory(true);
+    try {
+      const targetShopId = userProfile?.shop_id || currentUser?.shop_id || shopInfo?.id;
+      const [y, m] = monthStr.split('-').map(Number);
+      const startOfMonth = new Date(y, m - 1, 1, 0, 0, 0, 0);
+      const endOfMonth = new Date(y, m, 0, 23, 59, 59, 999);
+
+      let schedQuery = supabase
+        .from('employee_schedules')
+        .select('work_date, start_time, end_time')
+        .eq('employee_id', currentUser.id)
+        .gte('work_date', toLocalDateStr(startOfMonth.toISOString()))
+        .lte('work_date', toLocalDateStr(endOfMonth.toISOString()));
+      if (targetShopId) schedQuery = schedQuery.eq('shop_id', targetShopId);
+
+      let timeQuery = supabase
+        .from('time_entries')
+        .select('*')
+        .eq('user_id', currentUser.id)
+        .gte('created_at', startOfMonth.toISOString())
+        .lte('created_at', endOfMonth.toISOString())
+        .order('created_at', { ascending: false });
+      if (targetShopId) timeQuery = timeQuery.eq('shop_id', targetShopId);
+
+      const [{ data: scheds }, { data: entries }] = await Promise.all([schedQuery, timeQuery]);
+
+      const sMap = {};
+      (scheds || []).forEach((s) => {
+        sMap[s.work_date] = s;
+      });
+      setAttendanceSchedulesMap(sMap);
+      setAttendanceHistory(entries || []);
+    } catch (err) {
+      console.error('Error fetching attendance history:', err);
+    } finally {
+      setLoadingAttendanceHistory(false);
+    }
+  };
+
   useEffect(() => {
-    const fetchShopDetails = async () => {
+    if (showAttendanceModal) {
+      fetchEmployeeAttendanceHistory(selectedAttendanceMonth);
+    }
+  }, [showAttendanceModal, selectedAttendanceMonth]);
+
+  // ดึงประวัติใบลาและประวัติการเบิกเงินของพนักงาน
+  const fetchMyLeavesAndAdvances = async (empId) => {
+    if (!empId) return;
+    try {
+      const [{ data: leavesData }, { data: advancesData }] = await Promise.all([
+        supabase
+          .from('leaves')
+          .select('*')
+          .eq('user_id', empId)
+          .order('created_at', { ascending: false })
+          .limit(50),
+        supabase
+          .from('advances')
+          .select('*')
+          .eq('user_id', empId)
+          .order('created_at', { ascending: false })
+          .limit(50)
+      ]);
+
+      setMyLeaves(leavesData || []);
+      setMyAdvances(advancesData || []);
+    } catch (err) {
+      console.error('Error fetching leaves/advances history:', err);
+    }
+  };
+
+  useEffect(() => {
+    const fetchAllInitialData = async () => {
       const targetShopId = currentUser?.shop_id || currentUser?.shops?.id;
-      if (!targetShopId) return;
+      if (!targetShopId || !currentUser?.id) return;
 
       try {
-        const { data, error } = await supabase
+        const { data: shopData } = await supabase
           .from('shops')
           .select('*')
           .eq('id', targetShopId)
           .single();
+        if (shopData) setShopInfo(shopData);
 
-        if (!error && data) {
-          setShopInfo(data);
-        }
+        const { data: freshUser } = await supabase
+          .from('users')
+          .select('*')
+          .eq('id', currentUser.id)
+          .single();
+        if (freshUser) setUserProfile(freshUser);
+
+        const activeShopId = freshUser?.shop_id || targetShopId;
+
+        const { data: teamData } = await supabase
+          .from('users')
+          .select('id, name, position')
+          .eq('shop_id', activeShopId)
+          .eq('role', 'employee')
+          .eq('status', 'approved')
+          .neq('id', currentUser.id)
+          .order('name', { ascending: true });
+        setCoworkers(teamData || []);
+
+        await Promise.all([
+          fetchScheduleAndTransfers(activeShopId, currentUser.id),
+          fetchMyLeavesAndAdvances(currentUser.id)
+        ]);
       } catch (err) {
-        console.error('Error fetching shop details:', err);
+        console.error('Error fetching initial employee data:', err);
       }
     };
 
-    fetchShopDetails();
+    fetchAllInitialData();
   }, [currentUser]);
 
-  // ตรวจสอบวันหยุดประจำสัปดาห์
-  const checkIsOffDay = () => {
-    const userOffDay = currentUser?.off_day || shopInfo?.default_off_day || 'ไม่มีวันหยุด';
-    if (!userOffDay || userOffDay === 'ไม่มีวันหยุด' || userOffDay === 'ไม่มี') return false;
+  const fetchScheduleAndTransfers = async (shopId, empId) => {
+    try {
+      const curStr = getLocalTodayStr();
+      const monthPrefix = curStr.slice(0, 7);
+      const [y, m] = monthPrefix.split('-').map(Number);
+      const lastDay = new Date(y, m, 0).getDate();
 
+      const { data: schedData } = await supabase
+        .from('employee_schedules')
+        .select('*')
+        .eq('shop_id', shopId)
+        .eq('employee_id', empId)
+        .gte('work_date', `${monthPrefix}-01`)
+        .lte('work_date', `${monthPrefix}-${String(lastDay).padStart(2, '0')}`)
+        .order('work_date', { ascending: true });
+
+      const list = schedData || [];
+      setMonthSchedules(list);
+      const todayItem = list.find((item) => item.work_date === curStr) || null;
+      setTodaySchedule(todayItem);
+
+      const { data: transferData } = await supabase
+        .from('shift_transfers')
+        .select('*')
+        .eq('shop_id', shopId)
+        .or(`requester_id.eq.${empId},target_employee_id.eq.${empId}`)
+        .order('created_at', { ascending: false })
+        .limit(15);
+      setMyTransfers(transferData || []);
+    } catch (err) {
+      console.error('Error fetching schedules:', err);
+    }
+  };
+
+  const getTodayShiftStatus = () => {
+    const activeUser = userProfile || currentUser;
+
+    if (todaySchedule) {
+      if (todaySchedule.is_off_day) {
+        return {
+          isOff: true,
+          shiftLabel: todaySchedule.shift_name || 'วันหยุดตามตารางกะ',
+          startTime: '--:--',
+          endTime: '--:--',
+          isCustom: true
+        };
+      }
+      return {
+        isOff: false,
+        shiftLabel: todaySchedule.shift_name || 'กะงาน',
+        startTime: todaySchedule.start_time || activeUser?.work_start || '16:00',
+        endTime: todaySchedule.end_time || activeUser?.work_end || '00:00',
+        isCustom: true
+      };
+    }
+
+    if (activeUser?.is_flexible_shift) {
+      return {
+        isOff: false,
+        shiftLabel: 'ตามตารางกะ',
+        startTime: activeUser?.work_start || '16:00',
+        endTime: activeUser?.work_end || '00:00',
+        isCustom: false
+      };
+    }
+
+    const userOffDay = activeUser?.off_day || shopInfo?.default_off_day || 'ไม่มีวันหยุด';
     const thaiDays = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์'];
     const todayThai = thaiDays[currentTime.getDay()];
+    const isWeeklyOff =
+      userOffDay &&
+      userOffDay !== 'ไม่มีวันหยุด' &&
+      userOffDay !== 'ไม่มี' &&
+      userOffDay !== 'ตามตารางกะ' &&
+      userOffDay.includes(todayThai);
 
-    return userOffDay.includes(todayThai);
+    return {
+      isOff: isWeeklyOff,
+      shiftLabel: isWeeklyOff ? `วันหยุดประจำสัปดาห์ (${todayThai})` : 'กะคงที่',
+      startTime: activeUser?.work_start || shopInfo?.default_work_start || '16:00',
+      endTime: activeUser?.work_end || shopInfo?.default_work_end || '00:00',
+      isCustom: false
+    };
   };
 
-  const isOffDay = checkIsOffDay();
+  const todayShiftInfo = getTodayShiftStatus();
+  const isOffDay = todayShiftInfo.isOff;
 
   const showAlert = (title, message, type = 'success') => {
-    setAlertModal({
-      show: true,
-      type,
-      title,
-      message
-    });
+    setAlertModal({ show: true, type, title, message });
   };
 
-  // นาฬิกาเดินเรียลไทม์
   useEffect(() => {
     const timer = setInterval(() => setCurrentTime(new Date()), 1000);
     return () => clearInterval(timer);
   }, []);
 
-  // ดึงข้อมูลการลงเวลาของวันนี้
   useEffect(() => {
     if (currentUser?.id) {
       fetchTodayAttendance();
     }
   }, [currentUser]);
 
-  // ติดตามพิกัด GPS เรียลไทม์ (watchPosition) โดยอิงพิกัดจริงของร้านจาก shopInfo
   useEffect(() => {
     if (!shopInfo) return;
 
@@ -117,14 +325,14 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
       (pos) => {
         const userLat = pos.coords.latitude;
         const userLng = pos.coords.longitude;
-        
+
         const shopLat = shopInfo.latitude || 13.7563;
         const shopLng = shopInfo.longitude || 100.5018;
         const allowedRadius = shopInfo.radius_meters || 100;
 
         const dist = calculateDistance(userLat, userLng, shopLat, shopLng);
         const roundedDist = Math.round(dist);
-        
+
         setDistance(roundedDist);
 
         if (roundedDist <= allowedRadius) {
@@ -140,11 +348,7 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
         setIsInRange(false);
         setLocationStatus('กรุณาเปิด GPS และอนุญาตสิทธิ์ Location');
       },
-      { 
-        enableHighAccuracy: true,
-        timeout: 10000,
-        maximumAge: 0 
-      }
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
     );
 
     return () => navigator.geolocation.clearWatch(watchId);
@@ -164,11 +368,7 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
         .limit(1);
 
       if (error) throw error;
-      if (data && data.length > 0) {
-        setTodayEntry(data[0]);
-      } else {
-        setTodayEntry(null);
-      }
+      setTodayEntry(data && data.length > 0 ? data[0] : null);
     } catch (err) {
       console.error('Error fetching today entry:', err);
     }
@@ -188,10 +388,88 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
     return R * c;
   };
 
-  // ลงเวลาเข้า / ออก งาน
+  const uploadCheckinPhoto = async (dataUrl) => {
+    const res = await fetch(dataUrl);
+    const blob = await res.blob();
+    const fileName = `${currentUser.id}/${Date.now()}.jpg`;
+
+    const { error: uploadErr } = await supabase.storage
+      .from('checkins')
+      .upload(fileName, blob, { contentType: 'image/jpeg', upsert: true });
+
+    if (uploadErr) {
+      console.warn('Storage upload fallback:', uploadErr.message);
+      return dataUrl;
+    }
+
+    const { data: pubData } = supabase.storage.from('checkins').getPublicUrl(fileName);
+    return pubData?.publicUrl || dataUrl;
+  };
+
+  const executeClockRecord = async (photoUrl = null) => {
+    setLoading(true);
+    try {
+      const now = new Date().toISOString();
+
+      if (!todayEntry) {
+        let clockStatus = 'present';
+        if (todayShiftInfo.startTime && todayShiftInfo.startTime.includes(':')) {
+          const [sh, sm] = todayShiftInfo.startTime.split(':').map(Number);
+          const shiftStartObj = new Date();
+          shiftStartObj.setHours(sh, sm, 0, 0);
+          const graceMinutes = Number(shopInfo?.late_grace_minutes || 0);
+          shiftStartObj.setMinutes(shiftStartObj.getMinutes() + graceMinutes);
+          if (new Date() > shiftStartObj) {
+            clockStatus = 'late';
+          }
+        }
+
+        const payload = {
+          user_id: currentUser.id,
+          created_at: now,
+          status: clockStatus
+        };
+        if (photoUrl) payload.check_in_photo = photoUrl;
+
+        const shopId = userProfile?.shop_id || currentUser?.shop_id || shopInfo?.id;
+        if (shopId) payload.shop_id = shopId;
+
+        const { error } = await supabase.from('time_entries').insert([payload]);
+        if (error) throw error;
+
+        showAlert(
+          'ลงเวลาเข้างานสำเร็จ',
+          clockStatus === 'late'
+            ? 'ระบบบันทึกเวลาเข้างานเรียบร้อยแล้ว (สถานะ: มาสาย)'
+            : 'ระบบได้บันทึกเวลาเข้างานของคุณเรียบร้อยแล้ว',
+          'success'
+        );
+      } else if (!todayEntry.check_out) {
+        const updatePayload = { check_out: now };
+        if (photoUrl) updatePayload.check_out_photo = photoUrl;
+
+        const { error } = await supabase
+          .from('time_entries')
+          .update(updatePayload)
+          .eq('id', todayEntry.id);
+        if (error) throw error;
+
+        showAlert('ลงเวลาออกงานสำเร็จ', 'ระบบได้บันทึกเวลาออกงานเรียบร้อยแล้ว ขอบคุณสำหรับวันนี้ครับ!', 'success');
+      } else {
+        showAlert('แจ้งเตือน', 'คุณได้ลงเวลาออกงานของวันนี้ไปเรียบร้อยแล้ว', 'warning');
+      }
+
+      fetchTodayAttendance();
+    } catch (err) {
+      showAlert('เกิดข้อผิดพลาดในการลงเวลา', err.message, 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleClockAction = async () => {
     if (isOffDay) {
-      showAlert('วันนี้เป็นวันหยุด', 'วันนี้เป็นวันหยุดประจำสัปดาห์ของคุณ ไม่จำเป็นต้องลงเวลาเข้างานครับ', 'warning');
+      showAlert('วันนี้เป็นวันหยุด', 'วันนี้เป็นวันหยุดของคุณ ไม่จำเป็นต้องลงเวลาเข้างานครับ', 'warning');
       return;
     }
 
@@ -211,104 +489,140 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
       return;
     }
 
-    setLoading(true);
+    if (todayEntry?.check_out) {
+      showAlert('แจ้งเตือน', 'คุณได้ลงเวลาออกงานของวันนี้ไปเรียบร้อยแล้ว', 'warning');
+      return;
+    }
+
+    if (shopInfo?.require_checkin_photo) {
+      setShowCameraModal(true);
+      return;
+    }
+
+    await executeClockRecord(null);
+  };
+
+  const handleConfirmCameraPhoto = async (capturedDataUrl) => {
     try {
-      const now = new Date().toISOString();
-
-      if (!todayEntry) {
-        const payload = {
-          user_id: currentUser.id,
-          created_at: now,
-          status: 'present'
-        };
-
-        const shopId = currentUser?.shop_id || shopInfo?.id;
-        if (shopId) payload.shop_id = shopId;
-
-        const { error } = await supabase.from('time_entries').insert([payload]);
-        if (error) throw error;
-        showAlert('ลงเวลาเข้างานสำเร็จ', 'ระบบได้บันทึกเวลาเข้างานของคุณเรียบร้อยแล้ว', 'success');
-      } else if (!todayEntry.check_out) {
-        const { error } = await supabase
-          .from('time_entries')
-          .update({ check_out: now })
-          .eq('id', todayEntry.id);
-        if (error) throw error;
-        showAlert('ลงเวลาออกงานสำเร็จ', 'ระบบได้บันทึกเวลาออกงานเรียบร้อยแล้ว ขอบคุณสำหรับวันนี้ครับ!', 'success');
-      } else {
-        showAlert('แจ้งเตือน', 'คุณได้ลงเวลาออกงานของวันนี้ไปเรียบร้อยแล้ว', 'warning');
-      }
-
-      fetchTodayAttendance();
+      const uploadedUrl = await uploadCheckinPhoto(capturedDataUrl);
+      setShowCameraModal(false);
+      await executeClockRecord(uploadedUrl);
     } catch (err) {
-      showAlert('เกิดข้อผิดพลาดในการลงเวลา', err.message, 'error');
-    } finally {
-      setLoading(false);
+      setShowCameraModal(false);
+      showAlert('เกิดข้อผิดพลาดในการบันทึกรูป', err.message, 'error');
     }
   };
 
-  // ยื่นใบลา
   const handleSubmitLeave = async (e) => {
     e.preventDefault();
+    if (submittingRequest) return;
+
+    setSubmittingRequest(true);
     try {
-      const shopId = currentUser?.shop_id || shopInfo?.id;
+      const shopId = userProfile?.shop_id || currentUser?.shop_id || shopInfo?.id;
+      const submittedMonth = (leaveForm.start_date || todayDateStr).slice(0, 7);
       const payload = {
         user_id: currentUser.id,
         leave_type: leaveForm.leave_type,
         start_date: leaveForm.start_date,
         end_date: leaveForm.end_date,
-        reason: leaveForm.reason,
+        reason: leaveForm.reason.trim(),
         status: 'pending'
       };
-
       if (shopId) payload.shop_id = shopId;
 
       const { error } = await supabase.from('leaves').insert([payload]);
       if (error) throw error;
 
+      setLeaveForm({ leave_type: 'ลากิจ', start_date: todayDateStr, end_date: todayDateStr, reason: '' });
+      await fetchMyLeavesAndAdvances(currentUser.id);
+      setSelectedLeaveMonth(submittedMonth);
       setShowLeaveModal(false);
-      setLeaveForm({
-        leave_type: 'ลากิจ',
-        start_date: new Date().toISOString().split('T')[0],
-        end_date: new Date().toISOString().split('T')[0],
-        reason: ''
-      });
-      showAlert('ส่งใบลาสำเร็จ', 'คำขอลางานของคุณถูกส่งไปยังผู้ดูแลเรียบร้อยแล้ว', 'success');
+      showAlert('ส่งใบลาสำเร็จ', 'คำขอลางานของคุณถูกส่งไปยังผู้ดูแลเรียบร้อยแล้ว สามารถดูสถานะได้ในประวัติการลา', 'success');
     } catch (err) {
       showAlert('เกิดข้อผิดพลาดในการส่งใบลา', err.message, 'error');
+    } finally {
+      setSubmittingRequest(false);
     }
   };
 
-  // ขอเบิกเงินล่วงหน้า
   const handleSubmitAdvance = async (e) => {
     e.preventDefault();
+    if (submittingRequest) return;
+
+    const parsedAmount = parseFloat(advanceForm.amount);
+    if (!parsedAmount || Number.isNaN(parsedAmount) || parsedAmount <= 0) {
+      showAlert('จำนวนเงินไม่ถูกต้อง', 'กรุณาระบุจำนวนเงินขอเบิกให้มากกว่า 0 บาท', 'warning');
+      return;
+    }
+
+    setSubmittingRequest(true);
     try {
-      const shopId = currentUser?.shop_id || shopInfo?.id;
+      const shopId = userProfile?.shop_id || currentUser?.shop_id || shopInfo?.id;
       const payload = {
         user_id: currentUser.id,
-        amount: parseFloat(advanceForm.amount),
-        reason: advanceForm.reason,
+        amount: parsedAmount,
+        reason: advanceForm.reason.trim(),
         status: 'pending'
       };
-
       if (shopId) payload.shop_id = shopId;
 
       const { error } = await supabase.from('advances').insert([payload]);
       if (error) throw error;
 
-      setShowAdvanceModal(false);
       setAdvanceForm({ amount: '', reason: '' });
-      showAlert('ส่งคำขอเบิกเงินสำเร็จ', 'คำขอเบิกเงินล่วงหน้าถูกส่งไปยังผู้ดูแลเรียบร้อยแล้ว', 'success');
+      await fetchMyLeavesAndAdvances(currentUser.id);
+      setSelectedAdvanceMonth(todayDateStr.slice(0, 7));
+      setShowAdvanceModal(false);
+      showAlert('ส่งคำขอเบิกเงินสำเร็จ', 'คำขอเบิกเงินล่วงหน้าถูกส่งไปยังผู้ดูแลเรียบร้อยแล้ว สามารถดูสถานะได้ในประวัติการเบิก', 'success');
     } catch (err) {
       showAlert('เกิดข้อผิดพลาดในการขอเบิกเงิน', err.message, 'error');
+    } finally {
+      setSubmittingRequest(false);
     }
   };
 
-  const fullThaiDate = currentTime.toLocaleDateString('th-TH', { 
-    weekday: 'long', 
-    day: 'numeric', 
-    month: 'long', 
-    year: 'numeric' 
+  const handleSubmitSwapRequest = async (e) => {
+    e.preventDefault();
+    if (!swapForm.target_employee_id) {
+      showAlert('ข้อมูลไม่ครบ', 'กรุณาเลือกเพื่อนร่วมงานที่ต้องการโอนกะหรือสลับกะด้วยครับ', 'warning');
+      return;
+    }
+
+    setSubmittingSwap(true);
+    try {
+      const shopId = userProfile?.shop_id || currentUser?.shop_id || shopInfo?.id;
+      const payload = {
+        shop_id: shopId,
+        requester_id: currentUser.id,
+        target_employee_id: swapForm.target_employee_id,
+        transfer_type: swapForm.transfer_type,
+        source_date: swapForm.source_date,
+        target_date: swapForm.source_date,
+        reason: swapForm.reason.trim() || (swapForm.transfer_type === 'transfer' ? 'ขอโอนกะให้เข้างานแทน' : 'ขอสลับกะกัน'),
+        status: 'pending',
+        created_by_role: 'employee'
+      };
+
+      const { error } = await supabase.from('shift_transfers').insert([payload]);
+      if (error) throw error;
+
+      setSwapForm({ transfer_type: 'transfer', target_employee_id: '', source_date: todayDateStr, reason: '' });
+      setShowScheduleModal(false);
+      await fetchScheduleAndTransfers(shopId, currentUser.id);
+      showAlert('ส่งคำขอเปลี่ยนกะสำเร็จ', 'คำขอโอน/สลับกะถูกส่งไปให้เจ้าของร้านอนุมัติเรียบร้อยแล้ว', 'success');
+    } catch (err) {
+      showAlert('เกิดข้อผิดพลาด', err.message, 'error');
+    } finally {
+      setSubmittingSwap(false);
+    }
+  };
+
+  const fullThaiDate = currentTime.toLocaleDateString('th-TH', {
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric'
   });
 
   const timeStr = currentTime.toLocaleTimeString('th-TH', { hour12: false });
@@ -323,26 +637,24 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
   const isCheckedOut = !!todayEntry?.check_out;
   const displayShopName = shopInfo?.shop_name || 'กำลังโหลดชื่อร้าน...';
 
-  // ROUTING แท็บเงินเดือน
   if (activeTab === 'payroll') {
     return (
-      <EmployeePayroll 
-        currentUser={currentUser} 
-        selectedBranch={shopInfo} 
-        onBack={() => setActiveTab('home')} 
-        onTabChange={(tab) => setActiveTab(tab)} 
+      <EmployeePayroll
+        currentUser={userProfile || currentUser}
+        selectedBranch={shopInfo}
+        onBack={() => setActiveTab('home')}
+        onTabChange={(tab) => setActiveTab(tab)}
       />
     );
   }
 
-  // ROUTING แท็บฉัน (โปรไฟล์)
   if (activeTab === 'profile') {
     return (
-      <EmployeeProfile 
-        currentUser={currentUser} 
-        selectedBranch={shopInfo} 
-        onBack={() => setActiveTab('home')} 
-        onTabChange={(tab) => setActiveTab(tab)} 
+      <EmployeeProfile
+        currentUser={userProfile || currentUser}
+        selectedBranch={shopInfo}
+        onBack={() => setActiveTab('home')}
+        onTabChange={(tab) => setActiveTab(tab)}
         onLogout={onLogout}
       />
     );
@@ -350,434 +662,145 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
 
   return (
     <div className="min-h-screen w-full bg-gray-50 flex flex-col relative overflow-x-hidden">
-      
-      {/* ส่วนเนื้อหาหลัก สามารถ Scroll ได้ */}
-      <div className="flex-1 pb-24 w-full">
-        
-        {/* TAB 1: หน้าหลัก (Home) */}
+      <div className="flex-1 pb-28 w-full">
         {activeTab === 'home' && (
-          <div>
-            
-            {/* TOP GREEN HEADER */}
-            <div className="bg-[#15803d] pt-5 pb-10 px-5 sm:px-6 text-center text-white relative rounded-b-[36px] sm:rounded-b-[48px] shadow-md w-full">
-              <div className="max-w-3xl mx-auto relative">
-                <button
-                  onClick={onLogout}
-                  className="absolute top-0 right-0 w-8 h-8 sm:w-9 sm:h-9 bg-white/20 hover:bg-white/30 text-white rounded-full flex items-center justify-center backdrop-blur-sm transition active:scale-95 cursor-pointer"
-                >
-                  <LogOut size={16} />
-                </button>
-
-                <p className="text-xs sm:text-sm font-medium text-emerald-100 tracking-wide">
-                  {fullThaiDate}
-                </p>
-                
-                <h1 className="text-2xl sm:text-4xl font-black font-mono tracking-wider my-1">
-                  {timeStr}
-                </h1>
-
-                <div className="inline-flex items-center space-x-1.5 px-3.5 py-1 bg-white/20 backdrop-blur-md rounded-full text-xs font-medium">
-                  <span className={`w-2.5 h-2.5 rounded-full ${
-                    isOffDay 
-                      ? 'bg-indigo-300 animate-pulse'
-                      : isCheckedOut 
-                      ? 'bg-red-400' 
-                      : isCheckedIn 
-                      ? 'bg-emerald-300 animate-pulse' 
-                      : 'bg-amber-400 animate-pulse'
-                  }`}></span>
-                  <span>
-                    {isOffDay 
-                      ? 'วันนี้วันหยุดของคุณ' 
-                      : isCheckedOut 
-                      ? 'ออกงานเรียบร้อยแล้ว' 
-                      : isCheckedIn 
-                      ? 'เข้างานแล้ว' 
-                      : 'ยังไม่เข้างาน'}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* คอนเทนเนอร์หลักตรงกลาง */}
-            <div className="max-w-3xl mx-auto p-4 sm:p-6 space-y-4 sm:space-y-6">
-
-              {/* PROFILE CARD OVERLAY */}
-              <div className="-mt-10 relative z-10 bg-white rounded-3xl p-3.5 sm:p-5 shadow-sm border border-gray-100 flex items-center justify-between">
-                <div className="flex items-center space-x-3.5">
-                  <div className="w-12 h-12 sm:w-14 sm:h-14 bg-gray-100 rounded-full border border-emerald-200 overflow-hidden shrink-0 flex items-center justify-center font-bold text-gray-400 text-base sm:text-lg">
-                    {currentUser?.avatar_url ? (
-                      <img src={currentUser.avatar_url} alt={currentUser.name} className="w-full h-full object-cover" />
-                    ) : (
-                      <span>{currentUser?.name ? currentUser.name.charAt(0) : 'U'}</span>
-                    )}
-                  </div>
-
-                  <div>
-                    <h3 className="font-extrabold text-gray-800 text-sm sm:text-base leading-tight">{currentUser?.name || 'สมชาย ใจดี'}</h3>
-                    <p className="text-xs text-gray-400">ตำแหน่ง: {currentUser?.position || 'พนักงานทั่วไป'}</p>
-                    
-                    <div className="mt-1 inline-flex items-center space-x-1 bg-emerald-50 text-[#15803d] text-[10px] sm:text-xs font-bold px-2 py-0.5 rounded-md border border-emerald-100">
-                      <Store size={12} />
-                      <span>{displayShopName}</span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="bg-gray-50 p-2 sm:p-2.5 rounded-xl border border-gray-100 text-xs sm:text-sm font-mono space-y-1 text-gray-600">
-                  <div className="flex items-center space-x-1 text-emerald-700 font-bold">
-                    <ArrowRight size={13} className="text-emerald-600" />
-                    <span>{currentUser?.work_start || '15:30'} น.</span>
-                  </div>
-                  <div className="flex items-center space-x-1 text-orange-600 font-bold border-t border-gray-200 pt-1">
-                    <ArrowLeft size={13} className="text-orange-500" />
-                    <span>{currentUser?.work_end || '00:00'} น.</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* กล่องแสดงเวลาเข้างาน - ออกงาน */}
-              <div className="grid grid-cols-2 gap-3 text-xs sm:text-sm">
-                <div className="bg-white p-3.5 rounded-2xl border border-emerald-100 shadow-sm flex items-center space-x-3">
-                  <div className="w-9 h-9 sm:w-10 sm:h-10 bg-emerald-100 text-[#15803d] rounded-xl flex items-center justify-center shrink-0">
-                    <CheckCircle2 size={18} />
-                  </div>
-                  <div>
-                    <span className="text-[10px] sm:text-xs text-gray-400 font-medium block">เวลาเข้างาน</span>
-                    <span className="font-bold text-gray-800 font-mono text-xs sm:text-sm">
-                      {todayEntry ? formatTimeOnly(todayEntry.created_at) : '--:-- น.'}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="bg-white p-3.5 rounded-2xl border border-orange-100 shadow-sm flex items-center space-x-3">
-                  <div className="w-9 h-9 sm:w-10 sm:h-10 bg-orange-100 text-orange-600 rounded-xl flex items-center justify-center shrink-0">
-                    <Clock size={18} />
-                  </div>
-                  <div>
-                    <span className="text-[10px] sm:text-xs text-gray-400 font-medium block">เวลาออกงาน</span>
-                    <span className="font-bold text-gray-800 font-mono text-xs sm:text-sm">
-                      {todayEntry?.check_out ? formatTimeOnly(todayEntry.check_out) : '--:-- น.'}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              {/* GPS BANNER */}
-              <div className={`border rounded-2xl p-2.5 sm:p-3 text-center transition-all ${
-                isOffDay
-                  ? 'bg-indigo-50/90 border-indigo-200'
-                  : isInRange 
-                  ? 'bg-emerald-50/90 border-emerald-200' 
-                  : 'bg-red-50/90 border-red-200'
-              }`}>
-                <div className="flex items-center justify-center space-x-1.5 text-xs sm:text-sm">
-                  <MapPin size={15} className={isOffDay ? 'text-indigo-600' : isInRange ? 'text-[#15803d]' : 'text-red-600'} />
-                  <h4 className="font-bold text-xs sm:text-sm text-gray-800 truncate">
-                    ร้าน: {displayShopName}
-                  </h4>
-                  <span className={`text-[10px] sm:text-xs font-bold px-2 py-0.5 rounded-full ${
-                    isOffDay
-                      ? 'bg-indigo-100 text-indigo-800'
-                      : isInRange 
-                      ? 'bg-emerald-100 text-emerald-800' 
-                      : 'bg-red-100 text-red-800'
-                  }`}>
-                    {isOffDay ? 'วันหยุดพักผ่อน' : `ไม่เกิน ${shopInfo?.radius_meters || 100} ม.`}
-                  </span>
-                </div>
-                <p className={`text-[10px] sm:text-xs font-medium mt-1 ${
-                  isOffDay
-                    ? 'text-indigo-600 font-bold'
-                    : isInRange 
-                    ? 'text-emerald-600' 
-                    : 'text-red-500 animate-pulse'
-                }`}>
-                  {isOffDay ? 'วันนี้เป็นวันหยุดประจำสัปดาห์ ไม่ต้องลงเวลาเข้างาน' : locationStatus}
-                </p>
-              </div>
-
-              {/* ปุ่มวงกลมกดลงเวลางาน */}
-              <div className="my-6 flex justify-center">
-                <button
-                  onClick={handleClockAction}
-                  disabled={loading || isCheckedOut || isOffDay}
-                  className={`w-40 h-40 sm:w-48 sm:h-48 rounded-full shadow-2xl flex flex-col items-center justify-center text-white transition-all transform active:scale-95 border-4 border-white cursor-pointer ${
-                    isOffDay
-                      ? 'bg-indigo-600 shadow-indigo-600/30 cursor-not-allowed'
-                      : isCheckedOut
-                      ? 'bg-gray-400 cursor-not-allowed'
-                      : !isInRange
-                      ? 'bg-red-500 hover:bg-red-600 shadow-red-500/30'
-                      : isCheckedIn
-                      ? 'bg-orange-600 hover:bg-orange-700 shadow-orange-600/30'
-                      : 'bg-[#15803d] hover:bg-emerald-800 shadow-emerald-700/40'
-                  }`}
-                >
-                  {isOffDay ? (
-                    <Coffee size={40} strokeWidth={2.2} className="mb-1" />
-                  ) : (
-                    <Clock size={40} strokeWidth={2.2} className="mb-1" />
-                  )}
-                  <span className="text-base sm:text-lg font-black tracking-wide text-center px-2">
-                    {loading 
-                      ? 'กำลังบันทึก...' 
-                      : isOffDay
-                      ? 'วันนี้วันหยุด'
-                      : isCheckedOut 
-                      ? 'ออกงานแล้ว' 
-                      : !isInRange 
-                      ? 'อยู่นอกระยะร้าน' 
-                      : isCheckedIn 
-                      ? 'กดลงเวลาออกงาน' 
-                      : 'กดลงเวลางาน'}
-                  </span>
-                  <span className="text-[10px] sm:text-xs text-emerald-100 font-light mt-0.5">
-                    {isOffDay
-                      ? 'พักผ่อนให้เต็มที่ครับ'
-                      : isInRange 
-                      ? 'สแกนพิกัด GPS สำเร็จ' 
-                      : 'ระยะทางเกินกำหนด'}
-                  </span>
-                </button>
-              </div>
-
-              {/* ปุ่มยื่นใบลา & ขอเบิกเงิน */}
-              <div className="grid grid-cols-2 gap-3 pb-2">
-                <button
-                  onClick={() => setShowLeaveModal(true)}
-                  className="bg-white p-3.5 sm:p-4 rounded-2xl shadow-sm border border-gray-100 flex items-center justify-center space-x-2 text-gray-700 hover:bg-emerald-50/50 transition font-bold text-xs sm:text-sm active:scale-95 cursor-pointer"
-                >
-                  <FileText size={18} className="text-[#15803d]" />
-                  <span>ยื่นใบลา</span>
-                </button>
-
-                <button
-                  onClick={() => setShowAdvanceModal(true)}
-                  className="bg-white p-3.5 sm:p-4 rounded-2xl shadow-sm border border-gray-100 flex items-center justify-center space-x-2 text-gray-700 hover:bg-emerald-50/50 transition font-bold text-xs sm:text-sm active:scale-95 cursor-pointer"
-                >
-                  <Banknote size={18} className="text-[#15803d]" />
-                  <span>ขอเบิกเงิน</span>
-                </button>
-              </div>
-
-            </div>
-          </div>
+          <EmployeeHomeTab
+            userProfile={userProfile}
+            displayShopName={displayShopName}
+            shopInfo={shopInfo}
+            fullThaiDate={fullThaiDate}
+            timeStr={timeStr}
+            todayEntry={todayEntry}
+            todayShiftInfo={todayShiftInfo}
+            isOffDay={isOffDay}
+            isCheckedIn={isCheckedIn}
+            isCheckedOut={isCheckedOut}
+            isInRange={isInRange}
+            locationStatus={locationStatus}
+            loading={loading}
+            myLeaves={myLeaves}
+            myAdvances={myAdvances}
+            formatTimeOnly={formatTimeOnly}
+            onLogout={onLogout}
+            onClockAction={handleClockAction}
+            onOpenAttendanceHistory={() => {
+              setSelectedAttendanceMonth(todayDateStr.slice(0, 7));
+              setShowAttendanceModal(true);
+            }}
+            onOpenScheduleModal={() => {
+              setScheduleModalTab('calendar');
+              setShowScheduleModal(true);
+            }}
+            onOpenLeaveModal={(targetMonth) => {
+              setSelectedLeaveMonth(targetMonth || todayDateStr.slice(0, 7));
+              setLeaveModalTab(targetMonth ? 'history' : 'form');
+              setShowLeaveModal(true);
+            }}
+            onOpenAdvanceModal={(targetMonth) => {
+              setSelectedAdvanceMonth(targetMonth || todayDateStr.slice(0, 7));
+              setAdvanceModalTab(targetMonth ? 'history' : 'form');
+              setShowAdvanceModal(true);
+            }}
+          />
         )}
-
       </div>
 
-      {/* CUSTOM ALERT POPUP */}
-      {alertModal.show && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-center p-4 z-50 animate-in fade-in zoom-in duration-200">
-          <div className="bg-white w-full max-w-sm rounded-[32px] p-6 shadow-2xl text-center space-y-4">
-            
-            {alertModal.type === 'success' && (
-              <div className="w-16 h-16 bg-emerald-100 text-[#15803d] rounded-full flex items-center justify-center mx-auto shadow-inner">
-                <CheckCircle2 size={40} strokeWidth={2.5} />
-              </div>
-            )}
-            {alertModal.type === 'error' && (
-              <div className="w-16 h-16 bg-red-100 text-red-600 rounded-full flex items-center justify-center mx-auto shadow-inner">
-                <XCircle size={40} strokeWidth={2.5} />
-              </div>
-            )}
-            {alertModal.type === 'warning' && (
-              <div className="w-16 h-16 bg-amber-100 text-amber-600 rounded-full flex items-center justify-center mx-auto shadow-inner">
-                <AlertCircle size={40} strokeWidth={2.5} />
-              </div>
-            )}
+      {/* กล้องถ่ายรูปเช็คอิน */}
+      <CheckInCameraModal
+        isOpen={showCameraModal}
+        actionType={isCheckedIn ? 'out' : 'in'}
+        shopName={displayShopName}
+        employeeName={userProfile?.name}
+        onClose={() => setShowCameraModal(false)}
+        onConfirmPhoto={handleConfirmCameraPhoto}
+      />
 
-            <div>
-              <h3 className="font-extrabold text-gray-800 text-base sm:text-lg">{alertModal.title}</h3>
-              <p className="text-xs sm:text-sm text-gray-500 mt-1 leading-relaxed">{alertModal.message}</p>
-            </div>
+      {/* Modal ตารางกะ & ขอโอน/สลับกะ */}
+      <EmployeeScheduleModal
+        isOpen={showScheduleModal}
+        onClose={() => setShowScheduleModal(false)}
+        scheduleModalTab={scheduleModalTab}
+        setScheduleModalTab={setScheduleModalTab}
+        monthSchedules={monthSchedules}
+        todayDateStr={todayDateStr}
+        userProfile={userProfile}
+        shopInfo={shopInfo}
+        myTransfers={myTransfers}
+        swapForm={swapForm}
+        setSwapForm={setSwapForm}
+        coworkers={coworkers}
+        submittingSwap={submittingSwap}
+        onSubmitSwapRequest={handleSubmitSwapRequest}
+      />
 
-            <button
-              onClick={() => setAlertModal({ ...alertModal, show: false })}
-              className="w-full py-3 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl shadow-md transition text-xs sm:text-sm active:scale-95 cursor-pointer"
-            >
-              ตกลง
-            </button>
-          </div>
-        </div>
-      )}
+      {/* Modal ประวัติลงเวลา, ยื่นใบลา, ขอเบิกเงิน และ Alert */}
+      <EmployeeActionModals
+        alertModal={alertModal}
+        onCloseAlert={() => setAlertModal({ ...alertModal, show: false })}
+        showAttendanceModal={showAttendanceModal}
+        onCloseAttendanceModal={() => setShowAttendanceModal(false)}
+        selectedAttendanceMonth={selectedAttendanceMonth}
+        setSelectedAttendanceMonth={setSelectedAttendanceMonth}
+        attendanceHistory={attendanceHistory}
+        attendanceSchedulesMap={attendanceSchedulesMap}
+        loadingAttendanceHistory={loadingAttendanceHistory}
+        userProfile={userProfile || currentUser}
+        shopInfo={shopInfo}
+        showLeaveModal={showLeaveModal}
+        onCloseLeaveModal={() => setShowLeaveModal(false)}
+        leaveModalTab={leaveModalTab}
+        setLeaveModalTab={setLeaveModalTab}
+        selectedLeaveMonth={selectedLeaveMonth}
+        setSelectedLeaveMonth={setSelectedLeaveMonth}
+        myLeaves={myLeaves}
+        leaveForm={leaveForm}
+        setLeaveForm={setLeaveForm}
+        onSubmitLeave={handleSubmitLeave}
+        showAdvanceModal={showAdvanceModal}
+        onCloseAdvanceModal={() => setShowAdvanceModal(false)}
+        advanceModalTab={advanceModalTab}
+        setAdvanceModalTab={setAdvanceModalTab}
+        selectedAdvanceMonth={selectedAdvanceMonth}
+        setSelectedAdvanceMonth={setSelectedAdvanceMonth}
+        myAdvances={myAdvances}
+        advanceForm={advanceForm}
+        setAdvanceForm={setAdvanceForm}
+        onSubmitAdvance={handleSubmitAdvance}
+        submittingRequest={submittingRequest}
+      />
 
-      {/* MODAL ยื่นใบลา */}
-      {showLeaveModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200">
-          <div className="bg-white w-full max-w-md rounded-t-[32px] sm:rounded-[32px] p-5 sm:p-6 shadow-2xl space-y-4 text-xs sm:text-sm">
-            <div className="flex justify-between items-center border-b pb-3">
-              <div className="flex items-center space-x-2">
-                <div className="w-8 h-8 bg-emerald-100 text-[#15803d] rounded-xl flex items-center justify-center">
-                  <FileText size={18} />
-                </div>
-                <h3 className="font-extrabold text-gray-800 text-sm sm:text-base">ยื่นใบลา</h3>
-              </div>
-              <button 
-                onClick={() => setShowLeaveModal(false)} 
-                className="w-7 h-7 bg-gray-100 hover:bg-gray-200 text-gray-500 font-bold rounded-full flex items-center justify-center transition cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
-            <form onSubmit={handleSubmitLeave} className="space-y-3.5">
-              <div>
-                <label className="font-bold text-gray-700 block mb-1">ประเภทการลา</label>
-                <select
-                  value={leaveForm.leave_type}
-                  onChange={(e) => setLeaveForm({ ...leaveForm, leave_type: e.target.value })}
-                  className="w-full min-w-0 block p-2.5 sm:p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-medium text-xs sm:text-sm cursor-pointer box-border"
-                >
-                  <option value="ลากิจ">ลากิจ</option>
-                  <option value="ลาป่วย">ลาป่วย</option>
-                  <option value="ลาพักร้อน">ลาพักร้อน</option>
-                </select>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 sm:gap-3 w-full box-border">
-                <div className="min-w-0 overflow-hidden">
-                  <label className="font-bold text-gray-700 block mb-1 truncate text-[11px] sm:text-xs">ตั้งแต่วันที่</label>
-                  <input
-                    type="date"
-                    value={leaveForm.start_date}
-                    onChange={(e) => setLeaveForm({ ...leaveForm, start_date: e.target.value })}
-                    className="w-full min-w-0 block px-2 py-2 sm:p-2.5 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-[11px] sm:text-xs font-medium text-center box-border"
-                    required
-                  />
-                </div>
-                <div className="min-w-0 overflow-hidden">
-                  <label className="font-bold text-gray-700 block mb-1 truncate text-[11px] sm:text-xs">ถึงวันที่</label>
-                  <input
-                    type="date"
-                    value={leaveForm.end_date}
-                    onChange={(e) => setLeaveForm({ ...leaveForm, end_date: e.target.value })}
-                    className="w-full min-w-0 block px-2 py-2 sm:p-2.5 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-[11px] sm:text-xs font-medium text-center box-border"
-                    required
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="font-bold text-gray-700 block mb-1">เหตุผลการลา</label>
-                <textarea
-                  rows={3}
-                  value={leaveForm.reason}
-                  onChange={(e) => setLeaveForm({ ...leaveForm, reason: e.target.value })}
-                  placeholder="ระบุเหตุผลการลากิจ / ลาป่วย..."
-                  className="w-full min-w-0 block p-2.5 sm:p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm box-border"
-                  required
-                />
-              </div>
-
-              <button
-                type="submit"
-                className="w-full py-3.5 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl shadow-md transition text-xs sm:text-sm active:scale-95 cursor-pointer"
-              >
-                ยื่นใบลา
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL ขอเบิกเงิน */}
-      {showAdvanceModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200">
-          <div className="bg-white w-full max-w-md rounded-t-[32px] sm:rounded-[32px] p-6 shadow-2xl space-y-4 text-xs sm:text-sm">
-            <div className="flex justify-between items-center border-b pb-3">
-              <div className="flex items-center space-x-2">
-                <div className="w-8 h-8 bg-emerald-100 text-[#15803d] rounded-xl flex items-center justify-center">
-                  <Banknote size={18} />
-                </div>
-                <h3 className="font-extrabold text-gray-800 text-sm sm:text-base">ขอเบิกเงินล่วงหน้า</h3>
-              </div>
-              <button 
-                onClick={() => setShowAdvanceModal(false)} 
-                className="w-7 h-7 bg-gray-100 hover:bg-gray-200 text-gray-500 font-bold rounded-full flex items-center justify-center transition cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
-            <form onSubmit={handleSubmitAdvance} className="space-y-3.5">
-              <div>
-                <label className="font-bold text-gray-700 block mb-1">จำนวนเงินที่ขอเบิก (บาท)</label>
-                <input
-                  type="number"
-                  placeholder="เช่น 500"
-                  value={advanceForm.amount}
-                  onChange={(e) => setAdvanceForm({ ...advanceForm, amount: e.target.value })}
-                  className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm font-mono font-bold"
-                  required
-                />
-              </div>
-
-              <div>
-                <label className="font-bold text-gray-700 block mb-1">เหตุผลความจำเป็น</label>
-                <textarea
-                  rows={3}
-                  value={advanceForm.reason}
-                  onChange={(e) => setAdvanceForm({ ...advanceForm, reason: e.target.value })}
-                  placeholder="ระบุเหตุผลการขอเบิกเงินล่วงหน้า..."
-                  className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm"
-                  required
-                />
-              </div>
-
-              <button
-                type="submit"
-                className="w-full py-3.5 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl shadow-md transition text-xs sm:text-sm active:scale-95 cursor-pointer"
-              >
-                ส่งคำขอเบิกเงิน
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* BOTTOM NAVIGATION BAR จัดกลางตามทุกขนาดหน้าจอ */}
-      <div className="fixed bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-md bg-white/95 backdrop-blur-md rounded-[28px] shadow-xl border border-gray-100 p-1.5 flex justify-around items-center z-30">
-        
+      {/* BOTTOM NAVIGATION BAR */}
+      <div className="fixed bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-md sm:max-w-lg bg-white/95 backdrop-blur-md rounded-3xl shadow-xl border border-gray-100 p-1.5 flex justify-around items-center z-30">
         <button
           onClick={() => setActiveTab('home')}
-          className={`flex flex-col items-center py-1.5 px-5 rounded-2xl transition cursor-pointer ${
-            activeTab === 'home'
-              ? 'bg-emerald-50 text-[#15803d] font-bold'
-              : 'text-gray-400 hover:text-gray-600'
+          className={`flex-1 flex flex-col items-center py-1.5 px-4 rounded-2xl transition cursor-pointer ${
+            activeTab === 'home' ? 'bg-emerald-50 text-[#15803d] font-bold' : 'text-gray-400 hover:text-gray-600'
           }`}
         >
           <Home size={22} className={activeTab === 'home' ? 'text-[#15803d]' : 'text-gray-400'} />
-          <span className="text-[10px] mt-0.5">หน้าแรก</span>
+          <span className="text-[10px] sm:text-xs mt-0.5">หน้าแรก</span>
         </button>
 
         <button
           onClick={() => setActiveTab('payroll')}
-          className={`flex flex-col items-center py-1.5 px-5 rounded-2xl transition cursor-pointer ${
-            activeTab === 'payroll'
-              ? 'bg-emerald-50 text-[#15803d] font-bold'
-              : 'text-gray-400 hover:text-gray-600'
+          className={`flex-1 flex flex-col items-center py-1.5 px-4 rounded-2xl transition cursor-pointer ${
+            activeTab === 'payroll' ? 'bg-emerald-50 text-[#15803d] font-bold' : 'text-gray-400 hover:text-gray-600'
           }`}
         >
           <Wallet size={22} className={activeTab === 'payroll' ? 'text-[#15803d]' : 'text-gray-400'} />
-          <span className="text-[10px] mt-0.5">เงินเดือน</span>
+          <span className="text-[10px] sm:text-xs mt-0.5">เงินเดือน</span>
         </button>
 
         <button
           onClick={() => setActiveTab('profile')}
-          className={`flex flex-col items-center py-1.5 px-5 rounded-2xl transition cursor-pointer ${
-            activeTab === 'profile'
-              ? 'bg-emerald-50 text-[#15803d] font-bold'
-              : 'text-gray-400 hover:text-gray-600'
+          className={`flex-1 flex flex-col items-center py-1.5 px-4 rounded-2xl transition cursor-pointer ${
+            activeTab === 'profile' ? 'bg-emerald-50 text-[#15803d] font-bold' : 'text-gray-400 hover:text-gray-600'
           }`}
         >
           <User size={22} className={activeTab === 'profile' ? 'text-[#15803d]' : 'text-gray-400'} />
-          <span className="text-[10px] mt-0.5">ฉัน</span>
+          <span className="text-[10px] sm:text-xs mt-0.5">ฉัน</span>
         </button>
-
       </div>
-
     </div>
   );
 }

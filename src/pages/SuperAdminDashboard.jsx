@@ -3,7 +3,7 @@ import { supabase, setActiveShopId } from '../services/supabaseClient';
 import {
   ShieldCheck, Store, UserPlus, Lock, Unlock, Copy, Check,
   LogOut, Calendar, Users, RefreshCw, KeyRound, Plus, X,
-  Pencil, Trash2
+  Pencil, Trash2, Search, ChevronDown, ChevronUp, Hash
 } from 'lucide-react';
 
 export default function SuperAdminDashboard({ onBack }) {
@@ -12,6 +12,12 @@ export default function SuperAdminDashboard({ onBack }) {
   const [tenants, setTenants] = useState([]);
   const [loading, setLoading] = useState(false);
   const [copiedId, setCopiedId] = useState('');
+  const [copiedShopCodeId, setCopiedShopCodeId] = useState('');
+
+  // ค้นหา, ตัวกรอง และเปิด-ปิดฟอร์มสร้างลูกค้าใหม่
+  const [searchTerm, setSearchTerm] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'active' | 'suspended'
+  const [showCreateForm, setShowCreateForm] = useState(false);
 
   // ฟอร์มสร้างลูกค้าใหม่
   const [newTenant, setNewTenant] = useState({
@@ -46,6 +52,17 @@ export default function SuperAdminDashboard({ onBack }) {
     setActiveShopId(''); // เคลียร์รหัสร้านค้างในเครื่องทุกครั้งที่เข้าหน้า Super Admin
   }, []);
 
+  // ฟังก์ชันตรวจสอบรหัสผ่านแอดมิน: ต้องยาว >= 6 ตัว และมีทั้งตัวอักษรภาษาอังกฤษ + ตัวเลข
+  const validateAdminPassword = (pwd) => {
+    const trimmed = pwd.trim();
+    const hasLetter = /[a-zA-Z]/.test(trimmed);
+    const hasNumber = /[0-9]/.test(trimmed);
+    if (trimmed.length < 6 || !hasLetter || !hasNumber) {
+      return 'รหัสผ่านแอดมินต้องมีความยาวอย่างน้อย 6 ตัวอักษร และต้องมีทั้งตัวอักษรภาษาอังกฤษปนกับตัวเลข (เช่น shop123)';
+    }
+    return null;
+  };
+
   const fetchTenants = async (keyToUse = masterKey) => {
     setLoading(true);
     setActiveShopId('');
@@ -72,8 +89,9 @@ export default function SuperAdminDashboard({ onBack }) {
 
   const handleCreateTenant = async (e) => {
     e.preventDefault();
-    if (newTenant.admin_pin.trim().length !== 4) {
-      alert('รหัส PIN ต้องมี 4 หลัก');
+    const pwdError = validateAdminPassword(newTenant.admin_pin);
+    if (pwdError) {
+      alert(pwdError);
       return;
     }
     setCreating(true);
@@ -97,6 +115,7 @@ export default function SuperAdminDashboard({ onBack }) {
         max_branches: 1,
         expire_date: ''
       });
+      setShowCreateForm(false);
       fetchTenants();
     } catch (err) {
       alert('เกิดข้อผิดพลาด: ' + err.message);
@@ -119,7 +138,6 @@ export default function SuperAdminDashboard({ onBack }) {
     setAddingBranch(true);
     setActiveShopId('');
     try {
-      // 1. ค้นหาบัญชีเจ้าของร้าน (admin/owner) ของร้านต้นทาง
       let ownerUser = null;
       const { data: directAdmins, error: adminErr } = await supabase
         .from('users')
@@ -133,7 +151,6 @@ export default function SuperAdminDashboard({ onBack }) {
       if (directAdmins && directAdmins.length > 0) {
         ownerUser = directAdmins[0];
       } else {
-        // กรณีกดเพิ่มจากสาขาย่อย ให้ตามหาเจ้าของจากคอลัมน์ owner_id
         const { data: shopRow } = await supabase
           .from('shops')
           .select('owner_id')
@@ -154,21 +171,18 @@ export default function SuperAdminDashboard({ onBack }) {
         throw new Error('ไม่พบบัญชีเจ้าของร้านต้นทาง กรุณาตรวจสอบข้อมูลแอดมิน');
       }
 
-      // 2. ดึงค่าพิกัด latitude / longitude ของร้านต้นทางมาเป็นค่าเริ่มต้น
       const { data: parentShop } = await supabase
         .from('shops')
         .select('latitude, longitude')
         .eq('id', branchModalShop.shop_id)
         .maybeSingle();
 
-      // 3. อัปเดตสาขาหลักให้มี owner_id ตรงกัน (กันกรณีสาขาเก่ายังไม่มี owner_id)
       await supabase
         .from('shops')
         .update({ owner_id: ownerUser.id })
         .eq('id', branchModalShop.shop_id)
         .is('owner_id', null);
 
-      // 4. สร้างสาขาใหม่ผูกกับ owner_id เดียวกัน พร้อมค่า latitude/longitude ไม่ให้เป็น null
       const { error: insertErr } = await supabase
         .from('shops')
         .insert([{
@@ -182,7 +196,6 @@ export default function SuperAdminDashboard({ onBack }) {
 
       if (insertErr) throw insertErr;
 
-      // 5. นับจำนวนสาขาทั้งหมดของเจ้าของคนนี้ และอัปเดตโควต้า max_branches ให้อัตโนมัติ
       const { count } = await supabase
         .from('shops')
         .select('id', { count: 'exact', head: true })
@@ -194,7 +207,7 @@ export default function SuperAdminDashboard({ onBack }) {
         .update({ max_branches: updatedQuota })
         .eq('id', ownerUser.id);
 
-      alert(`เพิ่มสาขา "${newBranchName.trim()}" เรียบร้อยแล้ว!\nเจ้าของร้านสามารถล็อกอินด้วย PIN เดิมเพื่อเลือกสาขาได้ทันที`);
+      alert(`เพิ่มสาขา "${newBranchName.trim()}" เรียบร้อยแล้ว!\nเจ้าของร้านสามารถล็อกอินด้วยรหัสผ่านเดิมเพื่อเลือกสาขาได้ทันที`);
       setBranchModalShop(null);
       setNewBranchName('');
       fetchTenants();
@@ -222,15 +235,17 @@ export default function SuperAdminDashboard({ onBack }) {
     e.preventDefault();
     if (!editModalShop || !editForm.shop_name.trim()) return;
 
-    if (editModalShop.admin_name && editForm.admin_pin.trim().length !== 4) {
-      alert('รหัส PIN แอดมินต้องมี 4 หลัก');
-      return;
+    if (editModalShop.admin_name) {
+      const pwdError = validateAdminPassword(editForm.admin_pin);
+      if (pwdError) {
+        alert(pwdError);
+        return;
+      }
     }
 
     setSavingEdit(true);
     setActiveShopId('');
     try {
-      // 1. อัปเดตข้อมูลในตาราง shops
       const { error: shopErr } = await supabase
         .from('shops')
         .update({
@@ -242,13 +257,12 @@ export default function SuperAdminDashboard({ onBack }) {
 
       if (shopErr) throw shopErr;
 
-      // 2. หากเป็นร้านหลักที่มีบัญชีแอดมิน ให้อัปเดตชื่อแอดมินและ PIN ด้วย
       if (editModalShop.admin_name) {
         const { error: userErr } = await supabase
           .from('users')
           .update({
             name: editForm.admin_name.trim(),
-            pin: editForm.admin_pin.trim()
+            pin_code: editForm.admin_pin.trim()
           })
           .eq('shop_id', editModalShop.shop_id)
           .in('role', ['admin', 'owner']);
@@ -278,14 +292,12 @@ export default function SuperAdminDashboard({ onBack }) {
     setDeletingShopId(shop.shop_id);
     setActiveShopId('');
     try {
-      // ลบข้อมูลที่ผูกกับ shop_id ตามลำดับเพื่อป้องกันติด Foreign Key
       await supabase.from('payrolls').delete().eq('shop_id', shop.shop_id);
       await supabase.from('advances').delete().eq('shop_id', shop.shop_id);
       await supabase.from('leaves').delete().eq('shop_id', shop.shop_id);
       await supabase.from('time_entries').delete().eq('shop_id', shop.shop_id);
       await supabase.from('users').delete().eq('shop_id', shop.shop_id);
 
-      // ลบตัวร้าน/สาขาออกจากตาราง shops
       const { error: delErr } = await supabase
         .from('shops')
         .delete()
@@ -326,16 +338,43 @@ export default function SuperAdminDashboard({ onBack }) {
   };
 
   const handleCopyInvite = (shop) => {
-    const text = `ข้อมูลเข้าใช้งานระบบ TimeTrack\nร้าน: ${shop.shop_name}\nลิงก์เว็บ: ${window.location.origin}\nชื่อผู้ใช้งาน: ${shop.admin_name || '-'}\nรหัส PIN: ${shop.admin_pin || '-'}\nรหัสร้าน (สำหรับพนักงานลงทะเบียน): ${shop.shop_id}`;
+    const text = `เปิดระบบให้เรียบร้อยครับ นี่คือข้อมูลสำหรับเข้าใช้งานระบบ TimeTrack 🎉\nร้าน: ${shop.shop_name}\n\n🔗 ลิงก์เข้าใช้งานระบบ (ใช้ลิงก์เดียวกันทั้งเจ้าของร้านและพนักงาน):\n${window.location.origin}\n(แนะนำให้เปิดลิงก์ใน Safari หรือ Chrome แล้วกด "เพิ่มไปยังหน้าจอโฮม" เพื่อเก็บเป็นไอคอนแอปครับ)\n\n👨‍💼 สำหรับเจ้าของร้าน:\nเข้าลิงก์ด้านบน -> กดปุ่ม "เจ้าของร้าน" มุมขวาบน แล้วกรอกข้อมูลนี้:\n• ชื่อผู้ใช้งาน: ${shop.admin_name || '-'}\n• รหัสผ่าน: ${shop.admin_pin || '-'}\n\n👷‍♂️ สำหรับพนักงาน (ส่งลิงก์ด้านบนพร้อมรหัสร้านนี้ให้พนักงานสมัคร):\nเข้าลิงก์ด้านบน -> กดปุ่ม "ลงทะเบียนที่นี่" แล้วนำรหัสร้านด้านล่างไปวาง:\n${shop.shop_id}`;
     navigator.clipboard.writeText(text);
     setCopiedId(shop.shop_id);
     setTimeout(() => setCopiedId(''), 2000);
   };
 
+  const handleCopyShopCode = (shopId) => {
+    navigator.clipboard.writeText(shopId);
+    setCopiedShopCodeId(shopId);
+    setTimeout(() => setCopiedShopCodeId(''), 2000);
+  };
+
+  // คำนวณสถิติรวม
+  const activeCount = tenants.filter((t) => t.subscription_status === 'active').length;
+  const suspendedCount = tenants.filter((t) => t.subscription_status !== 'active').length;
+  const totalEmployees = tenants.reduce((sum, t) => sum + (Number(t.employee_count) || 0), 0);
+
+  // กรองรายชื่อร้านค้าตามคำค้นหาและสถานะ
+  const filteredTenants = tenants.filter((shop) => {
+    const matchesStatus =
+      statusFilter === 'all' ||
+      (statusFilter === 'active' && shop.subscription_status === 'active') ||
+      (statusFilter === 'suspended' && shop.subscription_status !== 'active');
+
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return matchesStatus;
+
+    const matchName = (shop.shop_name || '').toLowerCase().includes(q);
+    const matchAdmin = (shop.admin_name || '').toLowerCase().includes(q);
+    const matchId = (shop.shop_id || '').toLowerCase().includes(q);
+    return matchesStatus && (matchName || matchAdmin || matchId);
+  });
+
   // หน้าจอกรอกรหัสลับ Super Admin
   if (!isAuthenticated) {
     return (
-      <div className="min-h-screen bg-slate-900 flex items-center justify-center p-4">
+      <div className="min-h-screen w-full bg-slate-900 flex items-center justify-center p-4 overflow-x-hidden">
         <div className="bg-slate-800 border border-slate-700 p-6 sm:p-8 rounded-3xl max-w-sm w-full space-y-5 text-white shadow-2xl">
           <div className="w-16 h-16 bg-emerald-500/20 text-emerald-400 rounded-2xl flex items-center justify-center mx-auto border border-emerald-500/30">
             <ShieldCheck size={34} />
@@ -352,7 +391,7 @@ export default function SuperAdminDashboard({ onBack }) {
                 value={masterKey}
                 onChange={(e) => setMasterKey(e.target.value)}
                 placeholder="กรอก Master Key"
-                className="w-full pl-10 pr-4 py-3 bg-slate-900 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
+                className="w-full pl-10 pr-4 py-3 bg-slate-900 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500 box-border"
                 required
               />
             </div>
@@ -376,30 +415,30 @@ export default function SuperAdminDashboard({ onBack }) {
   }
 
   return (
-    <div className="min-h-screen bg-gray-50 pb-12">
+    <div className="min-h-screen w-full bg-gray-50 pb-12 overflow-x-hidden">
       {/* Header */}
-      <div className="bg-slate-900 text-white p-4 sm:p-6 shadow-md sticky top-0 z-20">
-        <div className="max-w-4xl mx-auto flex items-center justify-between">
-          <div className="flex items-center space-x-3">
-            <div className="p-2.5 bg-emerald-500/20 text-emerald-400 rounded-xl border border-emerald-500/30">
+      <div className="bg-slate-900 text-white p-4 sm:p-6 shadow-md sticky top-0 z-20 w-full">
+        <div className="max-w-4xl lg:max-w-6xl mx-auto flex items-center justify-between gap-3">
+          <div className="flex items-center space-x-3 min-w-0">
+            <div className="p-2.5 bg-emerald-500/20 text-emerald-400 rounded-xl border border-emerald-500/30 shrink-0">
               <ShieldCheck size={22} />
             </div>
-            <div>
-              <h1 className="font-extrabold text-base sm:text-lg">ระบบจัดการลูกค้า (Super Admin)</h1>
-              <p className="text-xs text-slate-400">เปิดร้านใหม่ & ควบคุมสิทธิ์การชำระเงิน</p>
+            <div className="min-w-0">
+              <h1 className="font-extrabold text-base sm:text-lg truncate">ระบบจัดการลูกค้า (Super Admin)</h1>
+              <p className="text-xs text-slate-400 truncate">เปิดร้านใหม่ & ควบคุมสิทธิ์การชำระเงิน</p>
             </div>
           </div>
-          <div className="flex items-center space-x-2">
+          <div className="flex items-center space-x-2 shrink-0">
             <button
               onClick={() => fetchTenants()}
-              className="p-2 bg-slate-800 hover:bg-slate-700 rounded-xl text-slate-300 cursor-pointer"
+              className="p-2.5 bg-slate-800 hover:bg-slate-700 rounded-xl text-slate-300 cursor-pointer transition"
               title="รีเฟรชข้อมูล"
             >
-              <RefreshCw size={18} />
+              <RefreshCw size={17} className={loading ? 'animate-spin' : ''} />
             </button>
             <button
               onClick={onBack}
-              className="px-3 py-2 bg-red-500/20 hover:bg-red-500/30 text-red-300 rounded-xl text-xs font-bold flex items-center space-x-1 cursor-pointer"
+              className="px-3 py-2 bg-red-500/20 hover:bg-red-500/30 text-red-300 rounded-xl text-xs font-bold flex items-center space-x-1 cursor-pointer transition"
             >
               <LogOut size={15} />
               <span>ออก</span>
@@ -408,192 +447,369 @@ export default function SuperAdminDashboard({ onBack }) {
         </div>
       </div>
 
-      <div className="max-w-4xl mx-auto p-4 sm:p-6 space-y-6">
-        {/* ฟอร์มเปิดร้านลูกค้าใหม่ในปุ่มเดียว */}
-        <div className="bg-white p-5 sm:p-6 rounded-3xl shadow-sm border border-gray-100 space-y-4">
-          <h2 className="font-extrabold text-gray-800 text-sm sm:text-base flex items-center space-x-2 border-b pb-3">
-            <UserPlus size={18} className="text-emerald-600" />
-            <span>เปิดร้านลูกค้าใหม่ (สร้างร้าน + แอดมินพร้อมกัน)</span>
-          </h2>
+      <div className="max-w-4xl lg:max-w-6xl mx-auto p-4 sm:p-6 space-y-5">
+        {/* แถบสรุปภาพรวม 4 ช่อง */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5">
+          <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-100 shadow-xs">
+            <p className="text-[11px] sm:text-xs text-gray-400 font-medium">ร้าน / สาขาทั้งหมด</p>
+            <p className="text-xl sm:text-2xl font-black text-gray-800 font-mono mt-0.5">{tenants.length}</p>
+          </div>
+          <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-emerald-100 shadow-xs">
+            <p className="text-[11px] sm:text-xs text-emerald-700 font-medium">ใช้งานปกติ</p>
+            <p className="text-xl sm:text-2xl font-black text-[#15803d] font-mono mt-0.5">{activeCount}</p>
+          </div>
+          <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-red-100 shadow-xs">
+            <p className="text-[11px] sm:text-xs text-red-600 font-medium">ระงับการใช้งาน</p>
+            <p className="text-xl sm:text-2xl font-black text-red-600 font-mono mt-0.5">{suspendedCount}</p>
+          </div>
+          <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-blue-100 shadow-xs">
+            <p className="text-[11px] sm:text-xs text-blue-700 font-medium">พนักงานรวมทุกร้าน</p>
+            <p className="text-xl sm:text-2xl font-black text-blue-700 font-mono mt-0.5">{totalEmployees}</p>
+          </div>
+        </div>
 
-          <form onSubmit={handleCreateTenant} className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs sm:text-sm">
-            <div>
-              <label className="font-bold text-gray-700 block mb-1">ชื่อร้านลูกค้า *</label>
-              <input
-                type="text"
-                placeholder="เช่น ร้านคาเฟ่สุขใจ"
-                value={newTenant.shop_name}
-                onChange={(e) => setNewTenant({ ...newTenant, shop_name: e.target.value })}
-                className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600"
-                required
-              />
+        {/* ปุ่มเปิด-ปิดฟอร์มสร้างลูกค้าใหม่ (ลดความรกของหน้าจอ) */}
+        <div className="bg-white rounded-3xl shadow-xs border border-gray-100 overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setShowCreateForm(!showCreateForm)}
+            className="w-full p-4 sm:p-5 flex items-center justify-between gap-3 hover:bg-emerald-50/40 transition cursor-pointer text-left"
+          >
+            <div className="flex items-center space-x-3 min-w-0">
+              <div className="w-10 h-10 bg-emerald-100 text-[#15803d] rounded-2xl flex items-center justify-center shrink-0">
+                <UserPlus size={20} />
+              </div>
+              <div className="min-w-0">
+                <h2 className="font-extrabold text-gray-800 text-sm sm:text-base truncate">
+                  เปิดร้านลูกค้าใหม่ (สร้างร้าน + แอดมินพร้อมกัน)
+                </h2>
+                <p className="text-[11px] sm:text-xs text-gray-400 truncate">
+                  กดเพื่อกรอกข้อมูลเปิดบัญชีให้ลูกค้าใหม่ทันที
+                </p>
+              </div>
             </div>
-
-            <div>
-              <label className="font-bold text-gray-700 block mb-1">ชื่อเจ้าของร้าน (ใช้ล็อกอิน) *</label>
-              <input
-                type="text"
-                placeholder="เช่น คุณบอส"
-                value={newTenant.admin_name}
-                onChange={(e) => setNewTenant({ ...newTenant, admin_name: e.target.value })}
-                className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600"
-                required
-              />
+            <div className="px-3 py-1.5 bg-[#15803d] text-white rounded-xl text-xs font-bold flex items-center space-x-1 shrink-0">
+              {showCreateForm ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+              <span>{showCreateForm ? 'ซ่อนฟอร์ม' : 'เปิดร้านใหม่'}</span>
             </div>
+          </button>
 
-            <div>
-              <label className="font-bold text-gray-700 block mb-1">ตั้งรหัส PIN แอดมิน (4 หลัก) *</label>
-              <input
-                type="text"
-                maxLength={4}
-                placeholder="เช่น 8899"
-                value={newTenant.admin_pin}
-                onChange={(e) => setNewTenant({ ...newTenant, admin_pin: e.target.value })}
-                className="w-full p-3 border rounded-xl bg-gray-50 font-mono font-bold focus:bg-white focus:outline-none focus:border-emerald-600"
-                required
-              />
-            </div>
+          {showCreateForm && (
+            <form
+              onSubmit={handleCreateTenant}
+              className="p-4 sm:p-6 pt-2 border-t border-gray-100 grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs sm:text-sm"
+            >
+              <div>
+                <label className="font-bold text-gray-700 block mb-1">ชื่อร้านลูกค้า *</label>
+                <input
+                  type="text"
+                  placeholder="เช่น ร้านคาเฟ่สุขใจ"
+                  value={newTenant.shop_name}
+                  onChange={(e) => setNewTenant({ ...newTenant, shop_name: e.target.value })}
+                  className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 box-border"
+                  required
+                />
+              </div>
 
-            <div>
-              <label className="font-bold text-gray-700 block mb-1">วันหมดอายุรอบบิล (เว้นว่างได้)</label>
-              <input
-                type="date"
-                value={newTenant.expire_date}
-                onChange={(e) => setNewTenant({ ...newTenant, expire_date: e.target.value })}
-                className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600"
-              />
-            </div>
+              <div>
+                <label className="font-bold text-gray-700 block mb-1">ชื่อเจ้าของร้าน (ใช้ล็อกอิน) *</label>
+                <input
+                  type="text"
+                  placeholder="เช่น คุณบอส"
+                  value={newTenant.admin_name}
+                  onChange={(e) => setNewTenant({ ...newTenant, admin_name: e.target.value })}
+                  className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 box-border"
+                  required
+                />
+              </div>
 
-            <div className="sm:col-span-2 pt-1">
+              <div>
+                <label className="font-bold text-gray-700 block mb-1">ตั้งรหัสผ่านแอดมิน (ตัวอักษร + ตัวเลข 6 ตัวขึ้นไป) *</label>
+                <input
+                  type="text"
+                  placeholder="เช่น admin8899"
+                  value={newTenant.admin_pin}
+                  onChange={(e) => setNewTenant({ ...newTenant, admin_pin: e.target.value })}
+                  className="w-full p-3 border rounded-xl bg-gray-50 font-mono font-bold focus:bg-white focus:outline-none focus:border-emerald-600 box-border"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="font-bold text-gray-700 block mb-1">วันหมดอายุรอบบิล (เว้นว่างได้)</label>
+                <input
+                  type="date"
+                  value={newTenant.expire_date}
+                  onChange={(e) => setNewTenant({ ...newTenant, expire_date: e.target.value })}
+                  className="w-full min-w-0 max-w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 box-border appearance-none"
+                />
+              </div>
+
+              <div className="sm:col-span-2 pt-1 flex flex-col sm:flex-row gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateForm(false)}
+                  className="w-full sm:w-auto px-5 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-2xl transition cursor-pointer"
+                >
+                  ยกเลิก
+                </button>
+                <button
+                  type="submit"
+                  disabled={creating}
+                  className="flex-1 py-3 bg-[#15803d] hover:bg-emerald-800 disabled:bg-gray-400 text-white font-bold rounded-2xl shadow-md transition cursor-pointer"
+                >
+                  {creating ? 'กำลังสร้างร้านและบัญชี...' : '+ ยืนยันสร้างร้านลูกค้าใหม่'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+
+        {/* แถบค้นหา & ตัวกรองสถานะ */}
+        <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-100 shadow-xs flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+          <div className="relative flex-1 min-w-0">
+            <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400" />
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="ค้นหาชื่อร้าน, ชื่อแอดมิน หรือรหัสร้าน..."
+              className="w-full pl-9 pr-8 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs sm:text-sm focus:bg-white focus:outline-none focus:border-emerald-600 box-border"
+            />
+            {searchTerm && (
               <button
-                type="submit"
-                disabled={creating}
-                className="w-full py-3.5 bg-[#15803d] hover:bg-emerald-800 disabled:bg-gray-400 text-white font-bold rounded-2xl shadow-md transition cursor-pointer"
+                type="button"
+                onClick={() => setSearchTerm('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
               >
-                {creating ? 'กำลังสร้างร้านและบัญชี...' : '+ สร้างร้านลูกค้าใหม่ทันที'}
+                <X size={15} />
               </button>
-            </div>
-          </form>
+            )}
+          </div>
+
+          <div className="grid grid-cols-3 gap-1 bg-gray-100 p-1 rounded-xl shrink-0 text-center">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('all')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                statusFilter === 'all' ? 'bg-white text-gray-800 shadow-xs' : 'text-gray-500'
+              }`}
+            >
+              ทั้งหมด ({tenants.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('active')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                statusFilter === 'active' ? 'bg-white text-[#15803d] shadow-xs' : 'text-gray-500'
+              }`}
+            >
+              ปกติ ({activeCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('suspended')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                statusFilter === 'suspended' ? 'bg-white text-red-600 shadow-xs' : 'text-gray-500'
+              }`}
+            >
+              ระงับ ({suspendedCount})
+            </button>
+          </div>
         </div>
 
         {/* รายชื่อร้านลูกค้าทั้งหมด */}
         <div className="space-y-3">
-          <h3 className="font-extrabold text-gray-700 text-sm px-1">
-            รายชื่อลูกค้าทั้งหมด ({tenants.length} ร้าน/สาขา)
-          </h3>
+          <div className="flex items-center justify-between px-1">
+            <h3 className="font-extrabold text-gray-700 text-xs sm:text-sm">
+              รายการร้านค้าที่แสดง ({filteredTenants.length} จาก {tenants.length} รายการ)
+            </h3>
+          </div>
 
-          {tenants.map((shop) => {
-            const isActive = shop.subscription_status === 'active';
-            const isDeletingThis = deletingShopId === shop.shop_id;
-            return (
-              <div
-                key={shop.shop_id}
-                className={`bg-white p-4 sm:p-5 rounded-2xl border shadow-sm flex flex-col justify-between gap-3.5 ${
-                  isActive ? 'border-gray-100' : 'border-red-200 bg-red-50/30'
-                }`}
-              >
-                <div className="space-y-1">
-                  <div className="flex items-center flex-wrap gap-2">
-                    <Store size={18} className={isActive ? 'text-emerald-600' : 'text-red-500'} />
-                    <span className="font-extrabold text-gray-800 text-sm sm:text-base">{shop.shop_name}</span>
-                    <span
-                      className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
-                        isActive ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-700'
-                      }`}
-                    >
-                      {isActive ? 'ใช้งานปกติ' : 'ระงับการใช้งาน'}
-                    </span>
-                    {!shop.admin_name && (
-                      <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-blue-50 text-blue-700 border border-blue-200">
-                        สาขาเพิ่มเติม
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="text-xs text-gray-500 flex flex-wrap gap-x-4 gap-y-1">
-                    {shop.admin_name ? (
-                      <span>แอดมิน: <strong className="text-gray-700">{shop.admin_name}</strong> (PIN: <strong className="font-mono text-emerald-700">{shop.admin_pin || '-'}</strong>)</span>
-                    ) : (
-                      <span className="text-blue-700 font-medium">ใช้บัญชีเจ้าของร้านหลักในการเข้าจัดการ</span>
-                    )}
-                    <span className="flex items-center space-x-1">
-                      <Users size={13} />
-                      <span>พนักงาน {shop.employee_count} คน</span>
-                    </span>
-                    {shop.expire_date && (
-                      <span className="flex items-center space-x-1 text-amber-700">
-                        <Calendar size={13} />
-                        <span>หมดอายุ: {shop.expire_date}</span>
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                {/* แถบปุ่มจัดการทั้งหมด */}
-                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-100">
-                  <button
-                    onClick={() => openAddBranchModal(shop)}
-                    className="px-3 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-bold flex items-center space-x-1 transition cursor-pointer"
-                  >
-                    <Plus size={14} />
-                    <span>เพิ่มสาขา</span>
-                  </button>
-
-                  <button
-                    onClick={() => openEditModal(shop)}
-                    className="px-3 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold flex items-center space-x-1 transition cursor-pointer"
-                  >
-                    <Pencil size={13} />
-                    <span>แก้ไข</span>
-                  </button>
-
-                  <button
-                    onClick={() => handleCopyInvite(shop)}
-                    className="px-3 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs font-bold flex items-center space-x-1.5 transition cursor-pointer"
-                  >
-                    {copiedId === shop.shop_id ? <Check size={14} className="text-emerald-600" /> : <Copy size={14} />}
-                    <span>{copiedId === shop.shop_id ? 'คัดลอกแล้ว' : 'คัดลอกข้อมูลส่งลูกค้า'}</span>
-                  </button>
-
-                  <button
-                    onClick={() => handleToggleStatus(shop)}
-                    className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center space-x-1 transition cursor-pointer ${
-                      isActive
-                        ? 'bg-orange-100 hover:bg-orange-200 text-orange-800'
-                        : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+          {filteredTenants.length === 0 ? (
+            <div className="bg-white p-10 rounded-3xl border border-gray-100 text-center text-xs sm:text-sm text-gray-400">
+              ไม่พบร้านค้าที่ตรงกับเงื่อนไขการค้นหา
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+              {filteredTenants.map((shop) => {
+                const isActive = shop.subscription_status === 'active';
+                const isDeletingThis = deletingShopId === shop.shop_id;
+                return (
+                  <div
+                    key={shop.shop_id}
+                    className={`bg-white p-4 sm:p-5 rounded-3xl border shadow-xs flex flex-col justify-between gap-3.5 transition ${
+                      isActive ? 'border-gray-100 hover:border-emerald-200' : 'border-red-200 bg-red-50/30'
                     }`}
                   >
-                    {isActive ? <Lock size={14} /> : <Unlock size={14} />}
-                    <span>{isActive ? 'ระงับร้าน' : 'ปลดล็อก'}</span>
-                  </button>
+                    <div className="space-y-2">
+                      {/* ชื่อร้าน & ป้ายสถานะ */}
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center space-x-2 min-w-0">
+                          <div
+                            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                              isActive ? 'bg-emerald-50 text-[#15803d]' : 'bg-red-100 text-red-600'
+                            }`}
+                          >
+                            <Store size={18} />
+                          </div>
+                          <div className="min-w-0">
+                            <h4 className="font-extrabold text-gray-800 text-sm sm:text-base truncate">
+                              {shop.shop_name}
+                            </h4>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyShopCode(shop.shop_id)}
+                              title="กดเพื่อคัดลอกรหัสร้าน"
+                              className="inline-flex items-center space-x-1 text-[10px] font-mono text-gray-400 hover:text-emerald-700 cursor-pointer"
+                            >
+                              <Hash size={10} />
+                              <span className="truncate max-w-[160px]">{shop.shop_id}</span>
+                              {copiedShopCodeId === shop.shop_id ? (
+                                <Check size={11} className="text-emerald-600" />
+                              ) : (
+                                <Copy size={10} />
+                              )}
+                            </button>
+                          </div>
+                        </div>
 
-                  <button
-                    onClick={() => handleDeleteShop(shop)}
-                    disabled={isDeletingThis}
-                    className="px-3 py-2 bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 rounded-xl text-xs font-bold flex items-center space-x-1 transition cursor-pointer ml-auto"
-                  >
-                    <Trash2 size={13} />
-                    <span>{isDeletingThis ? 'กำลังลบ...' : 'ลบ'}</span>
-                  </button>
-                </div>
-              </div>
-            );
-          })}
+                        <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
+                          <span
+                            className={`text-[10px] px-2.5 py-0.5 rounded-full font-bold ${
+                              isActive ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-700'
+                            }`}
+                          >
+                            {isActive ? 'ใช้งานปกติ' : 'ระงับการใช้งาน'}
+                          </span>
+                          {!shop.admin_name && (
+                            <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                              สาขาย่อย
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* ข้อมูลแอดมิน & สถิติร้าน */}
+                      <div className="bg-gray-50/90 p-3 rounded-2xl border border-gray-100 text-xs text-gray-600 space-y-1.5">
+                        {shop.admin_name ? (
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span>
+                              แอดมิน: <strong className="text-gray-800">{shop.admin_name}</strong>
+                            </span>
+                            <span>
+                              รหัสผ่าน:{' '}
+                              <strong className="font-mono text-[#15803d] bg-white px-2 py-0.5 rounded-md border border-emerald-200">
+                                {shop.admin_pin || '-'}
+                              </strong>
+                            </span>
+                          </div>
+                        ) : (
+                          <p className="text-blue-700 font-medium text-[11px]">
+                            ใช้บัญชีเจ้าของร้านหลักในการเข้าจัดการสาขานี้
+                          </p>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-gray-200/70 text-[11px] text-gray-500">
+                          <span className="flex items-center space-x-1 font-semibold">
+                            <Users size={13} className="text-gray-400" />
+                            <span>พนักงาน {shop.employee_count} คน</span>
+                          </span>
+                          {shop.expire_date ? (
+                            <span className="flex items-center space-x-1 text-amber-700 font-bold">
+                              <Calendar size={13} />
+                              <span>หมดอายุ: {shop.expire_date}</span>
+                            </span>
+                          ) : (
+                            <span className="text-gray-400">ไม่กำหนดวันหมดอายุ</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* ปุ่มคัดลอกข้อมูลส่งลูกค้า (เด่นชัด กดง่าย) */}
+                    <div className="space-y-2 pt-1">
+                      <button
+                        onClick={() => handleCopyInvite(shop)}
+                        className={`w-full py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer border ${
+                          copiedId === shop.shop_id
+                            ? 'bg-emerald-50 border-emerald-300 text-[#15803d]'
+                            : 'bg-slate-800 hover:bg-slate-900 border-slate-800 text-white'
+                        }`}
+                      >
+                        {copiedId === shop.shop_id ? (
+                          <>
+                            <Check size={15} className="text-emerald-600" />
+                            <span>คัดลอกข้อความเชิญเรียบร้อยแล้ว!</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy size={14} />
+                            <span>คัดลอกข้อมูล & ลิงก์ส่งให้ลูกค้า</span>
+                          </>
+                        )}
+                      </button>
+
+                      {/* แถบปุ่มจัดการรอง */}
+                      <div className="grid grid-cols-4 gap-1.5">
+                        <button
+                          onClick={() => openAddBranchModal(shop)}
+                          className="py-2 px-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl text-[11px] font-bold flex items-center justify-center space-x-1 transition cursor-pointer truncate"
+                        >
+                          <Plus size={13} className="shrink-0" />
+                          <span>เพิ่มสาขา</span>
+                        </button>
+
+                        <button
+                          onClick={() => openEditModal(shop)}
+                          className="py-2 px-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-[11px] font-bold flex items-center justify-center space-x-1 transition cursor-pointer truncate"
+                        >
+                          <Pencil size={12} className="shrink-0" />
+                          <span>แก้ไข</span>
+                        </button>
+
+                        <button
+                          onClick={() => handleToggleStatus(shop)}
+                          className={`py-2 px-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center space-x-1 transition cursor-pointer truncate ${
+                            isActive
+                              ? 'bg-orange-100 hover:bg-orange-200 text-orange-800'
+                              : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                          }`}
+                        >
+                          {isActive ? <Lock size={12} className="shrink-0" /> : <Unlock size={12} className="shrink-0" />}
+                          <span>{isActive ? 'ระงับ' : 'ปลดล็อก'}</span>
+                        </button>
+
+                        <button
+                          onClick={() => handleDeleteShop(shop)}
+                          disabled={isDeletingThis}
+                          className="py-2 px-1.5 bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 rounded-xl text-[11px] font-bold flex items-center justify-center space-x-1 transition cursor-pointer truncate"
+                        >
+                          <Trash2 size={12} className="shrink-0" />
+                          <span>{isDeletingThis ? 'ลบ...' : 'ลบ'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
 
       {/* Modal เพิ่มสาขาใหม่ให้ลูกค้าเดิม */}
       {branchModalShop && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-3xl p-6 max-w-md w-full space-y-4 shadow-2xl">
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
+          <div className="bg-white rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 max-w-md w-full space-y-4 shadow-2xl">
             <div className="flex items-center justify-between border-b pb-3">
               <h3 className="font-extrabold text-gray-800 text-base flex items-center space-x-2">
-                <Store size={18} className="text-emerald-600" />
+                <Store size={18} className="text-emerald-600 shrink-0" />
                 <span>เพิ่มสาขาใหม่ให้ลูกค้า</span>
               </h3>
               <button
                 onClick={() => setBranchModalShop(null)}
-                className="w-7 h-7 bg-gray-100 hover:bg-gray-200 rounded-full flex items-center justify-center text-gray-500 cursor-pointer"
+                className="w-8 h-8 bg-gray-100 hover:bg-gray-200 rounded-full flex items-center justify-center text-gray-500 cursor-pointer shrink-0"
               >
                 <X size={16} />
               </button>
@@ -601,7 +817,7 @@ export default function SuperAdminDashboard({ onBack }) {
 
             <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 text-xs text-emerald-800 space-y-1">
               <p>ร้านต้นทาง: <strong>{branchModalShop.shop_name}</strong></p>
-              <p>ระบบจะผูกสาขาใหม่เข้ากับบัญชีเจ้าของร้านเดิมโดยอัตโนมัติ ลูกค้าสามารถล็อกอินด้วย PIN เดิมแล้วกดเลือกสาขาได้ทันที</p>
+              <p>ระบบจะผูกสาขาใหม่เข้ากับบัญชีเจ้าของร้านเดิมโดยอัตโนมัติ ลูกค้าสามารถล็อกอินด้วยรหัสผ่านเดิมแล้วกดเลือกสาขาได้ทันที</p>
             </div>
 
             <form onSubmit={handleAddBranch} className="space-y-4 text-xs sm:text-sm">
@@ -612,7 +828,7 @@ export default function SuperAdminDashboard({ onBack }) {
                   value={newBranchName}
                   onChange={(e) => setNewBranchName(e.target.value)}
                   placeholder="เช่น ร้านคาเฟ่สุขใจ สาขา 2"
-                  className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-semibold"
+                  className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-semibold box-border"
                   required
                 />
               </div>
@@ -631,16 +847,16 @@ export default function SuperAdminDashboard({ onBack }) {
 
       {/* Modal แก้ไขข้อมูลร้านค้า/สาขา */}
       {editModalShop && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-3xl p-6 max-w-md w-full space-y-4 shadow-2xl">
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
+          <div className="bg-white rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 max-w-md w-full space-y-4 shadow-2xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b pb-3">
               <h3 className="font-extrabold text-gray-800 text-base flex items-center space-x-2">
-                <Pencil size={17} className="text-amber-600" />
+                <Pencil size={17} className="text-amber-600 shrink-0" />
                 <span>แก้ไขข้อมูลร้านค้า / สาขา</span>
               </h3>
               <button
                 onClick={() => setEditModalShop(null)}
-                className="w-7 h-7 bg-gray-100 hover:bg-gray-200 rounded-full flex items-center justify-center text-gray-500 cursor-pointer"
+                className="w-8 h-8 bg-gray-100 hover:bg-gray-200 rounded-full flex items-center justify-center text-gray-500 cursor-pointer shrink-0"
               >
                 <X size={16} />
               </button>
@@ -653,31 +869,30 @@ export default function SuperAdminDashboard({ onBack }) {
                   type="text"
                   value={editForm.shop_name}
                   onChange={(e) => setEditForm({ ...editForm, shop_name: e.target.value })}
-                  className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-semibold"
+                  className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-semibold box-border"
                   required
                 />
               </div>
 
               {editModalShop.admin_name && (
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="font-bold text-gray-700 block mb-1">ชื่อแอดมิน *</label>
                     <input
                       type="text"
                       value={editForm.admin_name}
                       onChange={(e) => setEditForm({ ...editForm, admin_name: e.target.value })}
-                      className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600"
+                      className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 box-border"
                       required
                     />
                   </div>
                   <div>
-                    <label className="font-bold text-gray-700 block mb-1">รหัส PIN (4 หลัก) *</label>
+                    <label className="font-bold text-gray-700 block mb-1">รหัสผ่าน (6 ตัวขึ้นไป) *</label>
                     <input
                       type="text"
-                      maxLength={4}
                       value={editForm.admin_pin}
                       onChange={(e) => setEditForm({ ...editForm, admin_pin: e.target.value })}
-                      className="w-full p-3 border rounded-xl bg-gray-50 font-mono font-bold focus:bg-white focus:outline-none focus:border-emerald-600"
+                      className="w-full p-3 border rounded-xl bg-gray-50 font-mono font-bold focus:bg-white focus:outline-none focus:border-emerald-600 box-border"
                       required
                     />
                   </div>
@@ -701,7 +916,7 @@ export default function SuperAdminDashboard({ onBack }) {
                   type="date"
                   value={editForm.expire_date}
                   onChange={(e) => setEditForm({ ...editForm, expire_date: e.target.value })}
-                  className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600"
+                  className="w-full min-w-0 max-w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 box-border appearance-none"
                 />
               </div>
 
@@ -710,7 +925,7 @@ export default function SuperAdminDashboard({ onBack }) {
                 <select
                   value={editForm.subscription_status}
                   onChange={(e) => setEditForm({ ...editForm, subscription_status: e.target.value })}
-                  className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-semibold"
+                  className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-semibold box-border"
                 >
                   <option value="active">ใช้งานปกติ (Active)</option>
                   <option value="suspended">ระงับการใช้งาน (Suspended)</option>

@@ -59,7 +59,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
     try {
       const { data, error } = await supabase
         .from('shops')
-        .select('id, shop_name, default_work_start, default_work_end, default_off_day')
+        .select('id, shop_name, default_flexible_shift, default_work_start, default_work_end, default_off_day')
         .eq('id', cleanId)
         .single();
 
@@ -105,24 +105,24 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
       return;
     }
 
-    const cleanPin = formData.pin_code.trim();
-    if (cleanPin.length !== 4) {
-      alert('กรุณากรอกรหัส PIN ให้ครบ 4 หลัก');
+    const cleanPhone = formData.pin_code.replace(/\D/g, '');
+    if (cleanPhone.length < 9 || cleanPhone.length > 10) {
+      alert('กรุณากรอกเบอร์โทรศัพท์ให้ถูกต้อง (9-10 หลัก)');
       return;
     }
 
     setLoading(true);
     setActiveShopId(lockedShop.id);
     try {
-      // เช็กรหัส PIN ซ้ำทั้งระบบ เพื่อกันล็อกอินชนกันข้ามร้าน
-      const { data: dupPin, error: pinErr } = await supabase
+      // เช็กเบอร์โทรศัพท์ซ้ำทั้งระบบ เพื่อกันล็อกอินชนกันข้ามร้าน
+      const { data: dupPhone, error: phoneErr } = await supabase
         .from('users')
         .select('id')
-        .eq('pin_code', cleanPin);
+        .eq('pin_code', cleanPhone);
 
-      if (pinErr) throw pinErr;
-      if (dupPin && dupPin.length > 0) {
-        alert(`รหัส PIN "${cleanPin}" ถูกใช้งานแล้ว กรุณาตั้งรหัส 4 หลักอื่น`);
+      if (phoneErr) throw phoneErr;
+      if (dupPhone && dupPhone.length > 0) {
+        alert(`เบอร์โทรศัพท์ "${cleanPhone}" ถูกใช้งานลงทะเบียนแล้ว กรุณาใช้เบอร์อื่น`);
         setLoading(false);
         return;
       }
@@ -133,13 +133,14 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
 
       const payload = {
         ...formData,
-        pin_code: cleanPin,
+        pin_code: cleanPhone,
         shop_id: lockedShop.id,
-        id_card_last4: cleanPin,
+        id_card_last4: cleanPhone.slice(-4) || '0000',
         role: 'employee',
         status: 'pending',
         salary_rate: 0,
         late_penalty_rate: 0,
+        is_flexible_shift: Boolean(lockedShop?.default_flexible_shift),
         work_start: defaultStart,
         work_end: defaultEnd,
         off_day: defaultOff
@@ -162,7 +163,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
       {/* แสดงหน้าส่งคำขอสำเร็จ */}
       {isSubmitted ? (
         <div className="flex-1 flex flex-col items-center justify-center p-4 sm:p-6 text-center animate-in fade-in zoom-in duration-200">
-          <div className="bg-white p-6 sm:p-8 rounded-3xl shadow-sm border border-gray-100 max-w-md w-full space-y-5 text-center">
+          <div className="bg-white p-6 sm:p-8 rounded-3xl shadow-sm border border-gray-100 max-w-md w-full space-y-5 text-center box-border">
             <div className="w-16 h-16 sm:w-20 sm:h-20 bg-emerald-100 text-[#15803d] rounded-full flex items-center justify-center shadow-inner mx-auto shrink-0">
               <CheckCircle2 size={40} className="sm:w-12 sm:h-12" strokeWidth={2.5} />
             </div>
@@ -193,8 +194,8 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
         <div className="flex-1 pb-10 w-full">
           
           {/* Header สีเขียวทรงโค้ง */}
-          <div className="bg-[#15803d] p-4 sm:p-6 text-white rounded-b-[28px] sm:rounded-b-[40px] shadow-md sticky top-0 z-20 w-full">
-            <div className="max-w-2xl mx-auto flex items-center space-x-3">
+          <div className="bg-[#15803d] p-4 sm:p-6 text-white rounded-b-3xl sm:rounded-b-4xl shadow-md sticky top-0 z-20 w-full">
+            <div className="max-w-2xl lg:max-w-3xl mx-auto flex items-center space-x-3">
               <button
                 type="button"
                 onClick={onBack}
@@ -212,7 +213,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
           </div>
 
           {/* คอนเทนเนอร์ฟอร์มลงทะเบียน */}
-          <div className="max-w-2xl mx-auto p-3.5 sm:p-6 space-y-4 sm:space-y-6">
+          <div className="max-w-2xl lg:max-w-3xl mx-auto p-3.5 sm:p-6 space-y-4 sm:space-y-6">
             <form id="register-form" onSubmit={handleSubmit} className="space-y-4 sm:space-y-5 text-xs sm:text-sm w-full">
               
               {/* ข้อมูลส่วนตัว */}
@@ -233,7 +234,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                       กำลังตรวจสอบข้อมูลร้าน...
                     </div>
                   ) : lockedShop ? (
-                    <div className="p-3 sm:p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between">
+                    <div className="p-3 sm:p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-2">
                       <div className="flex items-center space-x-2.5 min-w-0">
                         <Store size={18} className="text-[#15803d] shrink-0" />
                         <span className="font-bold text-emerald-900 text-xs sm:text-sm truncate">
@@ -247,28 +248,28 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                     </div>
                   ) : (
                     <div className="space-y-2">
-                      <div className="flex gap-2">
+                      <div className="flex flex-col sm:flex-row gap-2">
                         <input
                           type="text"
                           value={shopCodeInput}
                           onChange={(e) => setShopCodeInput(e.target.value)}
-                          placeholder="วางลิงก์ที่ได้รับจากแอดมิน"
-                          className="flex-1 min-w-0 p-2.5 sm:p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm font-mono"
+                          placeholder="วางลิงก์หรือรหัสร้านที่ได้รับจากแอดมิน"
+                          className="flex-1 min-w-0 p-2.5 sm:p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm font-mono box-border"
                         />
                         <button
                           type="button"
                           onClick={() => fetchSingleShop(shopCodeInput, false)}
-                          className="px-4 py-2.5 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center space-x-1 shrink-0 cursor-pointer transition"
+                          className="w-full sm:w-auto px-4 py-2.5 sm:py-3 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 shrink-0 cursor-pointer transition"
                         >
                           <Search size={15} />
-                          <span>ตรวจสอบ</span>
+                          <span>ตรวจสอบร้าน</span>
                         </button>
                       </div>
                       {shopError ? (
                         <p className="text-[11px] text-red-600 font-medium">{shopError}</p>
                       ) : (
                         <p className="text-[11px] text-gray-400">
-                          * แนะนำให้เข้าผ่านลิงก์หรือสแกน QR Code จากเจ้าของร้านเพื่อระบุสาขาอัตโนมัติ
+                          แนะนำให้เข้าผ่านลิงก์หรือสแกน QR Code จากเจ้าของร้านเพื่อระบุสาขาอัตโนมัติ
                         </p>
                       )}
                     </div>
@@ -287,23 +288,24 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                   />
                 </div>
 
-                {/* Grid 2 คอลัมน์ */}
-                <div className="grid grid-cols-2 gap-2.5 sm:gap-3 w-full box-border">
-                  <div className="min-w-0 overflow-hidden">
-                    <label className="font-bold text-gray-700 block mb-1 text-xs sm:text-sm truncate">ตั้งรหัส PIN (4 หลัก)</label>
+                {/* Grid 1 คอลัมน์บนมือถือ และ 2 คอลัมน์บนจอใหญ่ */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full box-border">
+                  <div className="min-w-0">
+                    <label className="font-bold text-gray-700 block mb-1 text-xs sm:text-sm">เบอร์โทรศัพท์ (10 หลัก)</label>
                     <input
-                      type="password"
-                      maxLength={4}
+                      type="tel"
+                      inputMode="numeric"
+                      maxLength={10}
                       value={formData.pin_code}
-                      onChange={(e) => setFormData({ ...formData, pin_code: e.target.value })}
-                      placeholder="1234"
+                      onChange={(e) => setFormData({ ...formData, pin_code: e.target.value.replace(/\D/g, '') })}
+                      placeholder="08XXXXXXXX"
                       className="w-full min-w-0 block p-2.5 sm:p-3 border rounded-xl bg-gray-50 text-center font-mono focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm font-bold box-border"
                       required
                     />
                   </div>
 
-                  <div className="min-w-0 overflow-hidden">
-                    <label className="font-bold text-gray-700 block mb-1 text-xs sm:text-sm truncate">ประเภทการจ้าง</label>
+                  <div className="min-w-0">
+                    <label className="font-bold text-gray-700 block mb-1 text-xs sm:text-sm">ประเภทการจ้าง</label>
                     <select
                       value={formData.employment_type}
                       onChange={(e) => setFormData({ ...formData, employment_type: e.target.value })}
@@ -329,7 +331,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
 
                 {/* รูปโปรไฟล์ */}
                 <div className="min-w-0">
-                  <label className="font-bold text-gray-700 block mb-1 truncate text-xs sm:text-sm">รูปโปรไฟล์ (ถ้ามี)</label>
+                  <label className="font-bold text-gray-700 block mb-1 truncate text-xs sm:text-sm">รูปโปรไฟล์</label>
                   <div className="flex items-center justify-between sm:justify-start gap-3 bg-gray-50 p-2.5 rounded-xl border border-dashed border-gray-300 w-full box-border">
                     <label className="cursor-pointer bg-white border border-gray-200 text-gray-700 px-3 py-2 rounded-lg font-bold text-xs sm:text-sm flex items-center space-x-1.5 hover:bg-gray-100 transition shadow-sm shrink-0 active:scale-95">
                       <Upload size={15} className="text-emerald-600 shrink-0" />
@@ -358,9 +360,9 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                   <span className="truncate">ข้อมูลบัญชีรับเงิน & QR Code</span>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2.5 sm:gap-3 w-full box-border">
-                  <div className="min-w-0 overflow-hidden">
-                    <label className="font-bold text-gray-700 block mb-1 text-xs sm:text-sm truncate">ธนาคาร</label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full box-border">
+                  <div className="min-w-0">
+                    <label className="font-bold text-gray-700 block mb-1 text-xs sm:text-sm">ธนาคาร</label>
                     <select
                       value={formData.bank_name}
                       onChange={(e) => setFormData({ ...formData, bank_name: e.target.value })}
@@ -376,8 +378,8 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                     </select>
                   </div>
 
-                  <div className="min-w-0 overflow-hidden">
-                    <label className="font-bold text-gray-700 block mb-1 text-xs sm:text-sm truncate">เลขบัญชี / พร้อมเพย์</label>
+                  <div className="min-w-0">
+                    <label className="font-bold text-gray-700 block mb-1 text-xs sm:text-sm">เลขบัญชี / พร้อมเพย์</label>
                     <input
                       type="text"
                       value={formData.bank_account_no}
