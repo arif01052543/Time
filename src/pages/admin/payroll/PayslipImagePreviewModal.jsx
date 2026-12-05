@@ -14,14 +14,14 @@ export default function PayslipImagePreviewModal({
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 bg-black/75 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200"
+      className="fixed inset-0 bg-black/75 backdrop-blur-sm flex justify-center items-center p-3 sm:p-5 z-50 animate-in fade-in duration-200 overflow-y-auto"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="bg-white w-full max-w-md sm:max-w-lg rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden text-left"
+        className="bg-white w-full max-w-md sm:max-w-lg rounded-3xl shadow-2xl flex flex-col max-h-[92dvh] overflow-hidden text-left my-auto"
       >
         {/* Header */}
-        <div className="p-4 px-5 border-b flex justify-between items-center gap-2 bg-white shrink-0">
+        <div className="p-3.5 sm:p-4 px-4 sm:px-5 border-b flex justify-between items-center gap-2 bg-white shrink-0">
           <div className="flex items-center space-x-2.5 min-w-0 text-left">
             <div className="w-8 h-8 bg-emerald-100 text-[#15803d] rounded-xl flex items-center justify-center shrink-0">
               <ImageIcon size={17} />
@@ -48,21 +48,21 @@ export default function PayslipImagePreviewModal({
         </div>
 
         {/* Image Preview Area */}
-        <div className="p-4 sm:p-5 bg-slate-100 overflow-y-auto flex-1 flex flex-col items-center justify-center">
-          <div className="rounded-2xl overflow-hidden shadow-lg border border-gray-200 bg-white max-w-full">
+        <div className="p-3.5 sm:p-5 bg-slate-100 overflow-y-auto flex-1 flex flex-col items-center justify-center min-h-0">
+          <div className="rounded-2xl overflow-hidden shadow-lg border border-gray-200 bg-white w-full max-w-[420px] mx-auto">
             <img
               src={imageDataUrl}
               alt="ตัวอย่างสลิปเงินเดือน"
-              className="w-full h-auto max-h-[62vh] object-contain block"
+              className="w-full h-auto max-h-[60dvh] object-contain block mx-auto"
             />
           </div>
-          <p className="text-[11px] text-gray-500 mt-2.5 text-center">
+          <p className="text-[11px] text-gray-500 mt-2.5 text-center shrink-0">
             ตรวจสอบความถูกต้องก่อนกดบันทึกรูปภาพ
           </p>
         </div>
 
         {/* Footer Buttons */}
-        <div className="p-4 bg-white border-t flex items-center gap-2.5 shrink-0">
+        <div className="p-3.5 sm:p-4 bg-white border-t flex items-center gap-2.5 shrink-0">
           <button
             type="button"
             onClick={onClose}
