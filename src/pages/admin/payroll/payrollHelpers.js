@@ -137,11 +137,11 @@ export const generateEmployeePayslipDataUrl = ({
   if (!emp) return null;
 
   const scale = 2;
-  const width = 520;
-  const height = 580;
-  const cardMargin = 16;
-  const innerLeft = cardMargin + 20;
-  const innerRight = width - cardMargin - 20;
+  const width = 620;
+  const height = 620;
+  const cardMargin = 20;
+  const innerLeft = cardMargin + 26;
+  const innerRight = width - cardMargin - 26;
   const innerWidth = innerRight - innerLeft;
 
   const canvas = document.createElement('canvas');
@@ -169,57 +169,57 @@ export const generateEmployeePayslipDataUrl = ({
   ctx.strokeRect(cardMargin, cardMargin, width - cardMargin * 2, height - cardMargin * 2);
 
   // Header สีเขียว
-  const headerHeight = 90;
+  const headerHeight = 96;
   ctx.fillStyle = '#15803d';
   ctx.fillRect(cardMargin, cardMargin, width - cardMargin * 2, headerHeight);
 
   // ป้ายสถานะมุมขวาบน (อยู่ในกรอบ innerRight พอดี)
-  const badgeW = 98;
-  const badgeH = 26;
+  const badgeW = 114;
+  const badgeH = 28;
   const badgeX = innerRight - badgeW;
-  const badgeY = cardMargin + 16;
+  const badgeY = cardMargin + 18;
   ctx.fillStyle = isPaid ? '#bbf7d0' : '#fef3c7';
   ctx.fillRect(badgeX, badgeY, badgeW, badgeH);
   ctx.fillStyle = isPaid ? '#14532d' : '#92400e';
-  ctx.font = 'bold 12px sans-serif';
+  ctx.font = 'bold 13px sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText(isPaid ? '✓ โอนจ่ายแล้ว' : 'รอโอนจ่าย', badgeX + badgeW / 2, badgeY + 17);
+  ctx.fillText(isPaid ? '✓ โอนจ่ายแล้ว' : 'รอโอนจ่าย', badgeX + badgeW / 2, badgeY + 19);
 
   // ชื่อเอกสาร & ร้าน (เว้นระยะไม่ให้ชนป้ายสถานะ)
   ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 19px sans-serif';
+  ctx.font = 'bold 21px sans-serif';
   ctx.textAlign = 'left';
   ctx.fillText(
-    fitText(ctx, 'ใบแจ้งรายละเอียดเงินเดือน', innerWidth - badgeW - 12),
+    fitText(ctx, 'ใบแจ้งรายละเอียดเงินเดือน', innerWidth - badgeW - 16),
     innerLeft,
-    cardMargin + 36
+    cardMargin + 39
   );
 
   ctx.fillStyle = '#dcfce7';
-  ctx.font = '12px sans-serif';
+  ctx.font = '13px sans-serif';
   ctx.fillText(
     fitText(ctx, `ร้าน: ${shopName}  |  รอบ: ${periodText}`, innerWidth),
     innerLeft,
-    cardMargin + 64
+    cardMargin + 68
   );
 
   // ข้อมูลพนักงาน
-  let y = cardMargin + headerHeight + 30;
+  let y = cardMargin + headerHeight + 32;
   ctx.textAlign = 'left';
   ctx.fillStyle = '#64748b';
-  ctx.font = '12px sans-serif';
+  ctx.font = '13px sans-serif';
   ctx.fillText('ชื่อพนักงาน', innerLeft, y);
 
   ctx.fillStyle = '#0f172a';
-  ctx.font = 'bold 17px sans-serif';
+  ctx.font = 'bold 19px sans-serif';
   ctx.fillText(
     fitText(ctx, `${emp.name} (${emp.position || 'พนักงาน'})`, innerWidth),
     innerLeft,
-    y + 24
+    y + 26
   );
 
   ctx.fillStyle = '#475569';
-  ctx.font = '12px sans-serif';
+  ctx.font = '13px sans-serif';
   ctx.fillText(
     fitText(
       ctx,
@@ -227,11 +227,11 @@ export const generateEmployeePayslipDataUrl = ({
       innerWidth
     ),
     innerLeft,
-    y + 46
+    y + 50
   );
 
   // เส้นคั่น
-  y += 62;
+  y += 68;
   ctx.strokeStyle = '#e2e8f0';
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -240,48 +240,50 @@ export const generateEmployeePayslipDataUrl = ({
   ctx.stroke();
 
   // กล่องสรุปเวลาทำงาน
-  y += 16;
+  y += 18;
   ctx.fillStyle = '#f1f5f9';
-  ctx.fillRect(innerLeft, y, innerWidth, 58);
+  ctx.fillRect(innerLeft, y, innerWidth, 64);
 
   const midX = innerLeft + innerWidth / 2;
+  ctx.textAlign = 'left';
   ctx.fillStyle = '#475569';
-  ctx.font = '11px sans-serif';
-  ctx.fillText(isPartTime ? 'เวลาทำงานรวม' : 'จำนวนวันทำงาน', innerLeft + 16, y + 21);
-  ctx.fillText('เวลามาสายสะสม', midX + 12, y + 21);
+  ctx.font = '12px sans-serif';
+  ctx.fillText(isPartTime ? 'เวลาทำงานรวม' : 'จำนวนวันทำงาน', innerLeft + 18, y + 23);
+  ctx.fillText('เวลามาสายสะสม', midX + 14, y + 23);
 
   ctx.fillStyle = '#0f172a';
-  ctx.font = 'bold 14px sans-serif';
+  ctx.font = 'bold 15px sans-serif';
   ctx.fillText(
     isPartTime ? `${emp.hoursWorked} ชม. (${emp.daysWorked} วัน)` : `${emp.daysWorked} วัน`,
-    innerLeft + 16,
-    y + 43
+    innerLeft + 18,
+    y + 47
   );
   ctx.fillStyle = emp.lateMinutes > 0 ? '#ea580c' : '#0f172a';
-  ctx.fillText(`${emp.lateMinutes} นาที (฿${emp.late_penalty_rate || 0}/นาที)`, midX + 12, y + 43);
+  ctx.fillText(`${emp.lateMinutes} นาที (฿${emp.late_penalty_rate || 0}/นาที)`, midX + 14, y + 47);
 
   // รายการเงินได้ (+)
-  y += 84;
+  y += 92;
+  ctx.textAlign = 'left';
   ctx.fillStyle = '#15803d';
-  ctx.font = 'bold 14px sans-serif';
+  ctx.font = 'bold 15px sans-serif';
   ctx.fillText('รายการเงินได้ (+)', innerLeft, y);
 
-  y += 26;
+  y += 28;
   ctx.fillStyle = '#334155';
-  ctx.font = '13px sans-serif';
+  ctx.font = '14px sans-serif';
   ctx.fillText(
     fitText(
       ctx,
       isPartTime
         ? `ค่าจ้างพื้นฐาน (${emp.hoursWorked} ชม. × ฿${emp.salary_rate})`
         : `ค่าจ้างพื้นฐาน (${emp.daysWorked} วัน × ฿${emp.salary_rate})`,
-      innerWidth - 130
+      innerWidth - 150
     ),
     innerLeft,
     y
   );
   ctx.textAlign = 'right';
-  ctx.font = 'bold 14px sans-serif';
+  ctx.font = 'bold 15px sans-serif';
   ctx.fillText(
     `฿${Number(grossVal).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
     innerRight,
@@ -289,33 +291,33 @@ export const generateEmployeePayslipDataUrl = ({
   );
 
   // รายการเงินหัก (-)
-  y += 32;
+  y += 34;
   ctx.textAlign = 'left';
   ctx.fillStyle = '#dc2626';
-  ctx.font = 'bold 14px sans-serif';
+  ctx.font = 'bold 15px sans-serif';
   ctx.fillText('รายการเงินหัก (-)', innerLeft, y);
 
-  y += 26;
+  y += 28;
   ctx.fillStyle = '#334155';
-  ctx.font = '13px sans-serif';
+  ctx.font = '14px sans-serif';
   ctx.fillText(`หักมาสาย (${emp.lateMinutes} นาที)`, innerLeft, y);
   ctx.textAlign = 'right';
   ctx.fillStyle = lateVal > 0 ? '#dc2626' : '#64748b';
-  ctx.font = 'bold 14px sans-serif';
+  ctx.font = 'bold 15px sans-serif';
   ctx.fillText(
     `-฿${Number(lateVal).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
     innerRight,
     y
   );
 
-  y += 26;
+  y += 28;
   ctx.textAlign = 'left';
   ctx.fillStyle = '#334155';
-  ctx.font = '13px sans-serif';
+  ctx.font = '14px sans-serif';
   ctx.fillText('หักเบิกเงินล่วงหน้า (อนุมัติแล้ว)', innerLeft, y);
   ctx.textAlign = 'right';
   ctx.fillStyle = advanceVal > 0 ? '#dc2626' : '#64748b';
-  ctx.font = 'bold 14px sans-serif';
+  ctx.font = 'bold 15px sans-serif';
   ctx.fillText(
     `-฿${Number(advanceVal).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
     innerRight,
@@ -323,8 +325,8 @@ export const generateEmployeePayslipDataUrl = ({
   );
 
   // กล่องสรุปยอดรับสุทธิ
-  y += 28;
-  const netBoxH = 74;
+  y += 30;
+  const netBoxH = 78;
   ctx.fillStyle = '#ecfdf5';
   ctx.fillRect(innerLeft, y, innerWidth, netBoxH);
   ctx.strokeStyle = '#15803d';
@@ -333,32 +335,32 @@ export const generateEmployeePayslipDataUrl = ({
 
   ctx.textAlign = 'left';
   ctx.fillStyle = '#065f46';
-  ctx.font = 'bold 14px sans-serif';
-  ctx.fillText('ยอดรับสุทธิ', innerLeft + 18, y + 30);
-  ctx.font = '12px sans-serif';
+  ctx.font = 'bold 15px sans-serif';
+  ctx.fillText('ยอดรับสุทธิ', innerLeft + 20, y + 32);
+  ctx.font = '13px sans-serif';
   ctx.fillStyle = '#047857';
-  ctx.fillText(`ประจำเดือน ${selectedMonth}`, innerLeft + 18, y + 52);
+  ctx.fillText(`ประจำเดือน ${selectedMonth}`, innerLeft + 20, y + 54);
 
   // ปรับขนาดตัวเลขยอดสุทธิอัตโนมัติถ้ายอดหลักแสน/ล้าน เพื่อไม่ให้ล้นกรอบขวาเด็ดขาด
   const netFormatted = `฿${Number(netVal).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2
   })}`;
-  let netFontSize = 24;
+  let netFontSize = 26;
   ctx.font = `bold ${netFontSize}px sans-serif`;
-  while (ctx.measureText(netFormatted).width > innerWidth - 155 && netFontSize > 16) {
+  while (ctx.measureText(netFormatted).width > innerWidth - 170 && netFontSize > 16) {
     netFontSize -= 1;
     ctx.font = `bold ${netFontSize}px sans-serif`;
   }
   ctx.textAlign = 'right';
   ctx.fillStyle = '#15803d';
-  ctx.fillText(netFormatted, innerRight - 18, y + 45);
+  ctx.fillText(netFormatted, innerRight - 20, y + 48);
 
   // วันที่ออกเอกสารด้านล่าง
   ctx.textAlign = 'center';
   ctx.fillStyle = '#94a3b8';
-  ctx.font = '11px sans-serif';
-  ctx.fillText(`ออกเอกสารเมื่อ: ${new Date().toLocaleString('th-TH')}`, width / 2, height - cardMargin - 12);
+  ctx.font = '12px sans-serif';
+  ctx.fillText(`ออกเอกสารเมื่อ: ${new Date().toLocaleString('th-TH')}`, width / 2, height - cardMargin - 14);
 
   const safeName = (emp.name || 'Employee').replace(/\s+/g, '_');
   return {
