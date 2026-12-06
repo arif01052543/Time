@@ -101,7 +101,6 @@ export const downloadDataUrl = async (dataUrl, fileName = 'TimeTrack_Image.png')
     if (err?.name === 'AbortError') return;
     console.error('Download image error:', err);
 
-    // Fallback สุดท้ายกรณีติด CORS หรือข้อจำกัดเบราว์เซอร์
     if (isIOS) {
       window.open(dataUrl, '_blank');
     } else {
@@ -126,6 +125,14 @@ const fitText = (ctx, text, maxWidth) => {
   return `${trimmed}...`;
 };
 
+// วาดข้อความชิดขวาแบบปลอดภัย 100% บน iOS Safari (ไม่ใช้ textAlign = 'right' และไม่ใช้ ctx.scale)
+const drawRightTextSafe = (ctx, text, rightX, y, maxWidth) => {
+  const safeStr = fitText(ctx, text, maxWidth);
+  const textWidth = ctx.measureText(safeStr).width;
+  ctx.textAlign = 'left';
+  ctx.fillText(safeStr, Math.max(0, rightX - textWidth), y);
+};
+
 // สร้างรูปภาพสลิป/ข้อมูลเงินเดือนของพนักงานรายบุคคล คืนค่าเป็น { dataUrl, fileName }
 export const generateEmployeePayslipDataUrl = ({
   shopName = 'สาขาหลัก',
@@ -136,19 +143,18 @@ export const generateEmployeePayslipDataUrl = ({
 }) => {
   if (!emp) return null;
 
-  const scale = 2;
-  const width = 620;
-  const height = 620;
-  const cardMargin = 20;
-  const innerLeft = cardMargin + 26;
-  const innerRight = width - cardMargin - 26;
+  // วาดที่ขนาดพิกเซลจริง 1:1 (ไม่ใช้ ctx.scale เพื่อป้องกันบั๊กพิกัดของ iOS Safari)
+  const width = 1080;
+  const height = 1080;
+  const cardMargin = 36;
+  const innerLeft = cardMargin + 48;
+  const innerRight = width - cardMargin - 48;
   const innerWidth = innerRight - innerLeft;
 
   const canvas = document.createElement('canvas');
-  canvas.width = width * scale;
-  canvas.height = height * scale;
+  canvas.width = width;
+  canvas.height = height;
   const ctx = canvas.getContext('2d');
-  ctx.scale(scale, scale);
 
   const isPartTime = emp.employment_type === 'part_time';
   const grossVal = paidData ? paidData.grossAmount : emp.grossSalary || 0;
@@ -165,61 +171,64 @@ export const generateEmployeePayslipDataUrl = ({
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(cardMargin, cardMargin, width - cardMargin * 2, height - cardMargin * 2);
   ctx.strokeStyle = '#e2e8f0';
-  ctx.lineWidth = 1.5;
+  ctx.lineWidth = 3;
   ctx.strokeRect(cardMargin, cardMargin, width - cardMargin * 2, height - cardMargin * 2);
 
   // Header สีเขียว
-  const headerHeight = 96;
+  const headerHeight = 172;
   ctx.fillStyle = '#15803d';
   ctx.fillRect(cardMargin, cardMargin, width - cardMargin * 2, headerHeight);
 
-  // ป้ายสถานะมุมขวาบน (อยู่ในกรอบ innerRight พอดี)
-  const badgeW = 114;
-  const badgeH = 28;
+  // ป้ายสถานะมุมขวาบน
+  const badgeW = 216;
+  const badgeH = 50;
   const badgeX = innerRight - badgeW;
-  const badgeY = cardMargin + 18;
+  const badgeY = cardMargin + 32;
   ctx.fillStyle = isPaid ? '#bbf7d0' : '#fef3c7';
   ctx.fillRect(badgeX, badgeY, badgeW, badgeH);
-  ctx.fillStyle = isPaid ? '#14532d' : '#92400e';
-  ctx.font = 'bold 13px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(isPaid ? '✓ โอนจ่ายแล้ว' : 'รอโอนจ่าย', badgeX + badgeW / 2, badgeY + 19);
 
-  // ชื่อเอกสาร & ร้าน (เว้นระยะไม่ให้ชนป้ายสถานะ)
+  const badgeLabel = isPaid ? '✓ โอนจ่ายแล้ว' : 'รอโอนจ่าย';
+  ctx.fillStyle = isPaid ? '#14532d' : '#92400e';
+  ctx.font = 'bold 24px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.textAlign = 'left';
+  const badgeTextW = ctx.measureText(badgeLabel).width;
+  ctx.fillText(badgeLabel, badgeX + (badgeW - badgeTextW) / 2, badgeY + 34);
+
+  // ชื่อเอกสาร & ร้าน
   ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 21px sans-serif';
+  ctx.font = 'bold 38px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.textAlign = 'left';
   ctx.fillText(
-    fitText(ctx, 'ใบแจ้งรายละเอียดเงินเดือน', innerWidth - badgeW - 16),
+    fitText(ctx, 'ใบแจ้งรายละเอียดเงินเดือน', innerWidth - badgeW - 28),
     innerLeft,
-    cardMargin + 39
+    cardMargin + 70
   );
 
   ctx.fillStyle = '#dcfce7';
-  ctx.font = '13px sans-serif';
+  ctx.font = '24px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText(
     fitText(ctx, `ร้าน: ${shopName}  |  รอบ: ${periodText}`, innerWidth),
     innerLeft,
-    cardMargin + 68
+    cardMargin + 122
   );
 
   // ข้อมูลพนักงาน
-  let y = cardMargin + headerHeight + 32;
+  let y = cardMargin + headerHeight + 56;
   ctx.textAlign = 'left';
   ctx.fillStyle = '#64748b';
-  ctx.font = '13px sans-serif';
+  ctx.font = '23px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText('ชื่อพนักงาน', innerLeft, y);
 
   ctx.fillStyle = '#0f172a';
-  ctx.font = 'bold 19px sans-serif';
+  ctx.font = 'bold 34px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText(
     fitText(ctx, `${emp.name} (${emp.position || 'พนักงาน'})`, innerWidth),
     innerLeft,
-    y + 26
+    y + 46
   );
 
   ctx.fillStyle = '#475569';
-  ctx.font = '13px sans-serif';
+  ctx.font = '23px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText(
     fitText(
       ctx,
@@ -227,140 +236,140 @@ export const generateEmployeePayslipDataUrl = ({
       innerWidth
     ),
     innerLeft,
-    y + 50
+    y + 88
   );
 
   // เส้นคั่น
-  y += 68;
+  y += 120;
   ctx.strokeStyle = '#e2e8f0';
-  ctx.lineWidth = 1;
+  ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(innerLeft, y);
   ctx.lineTo(innerRight, y);
   ctx.stroke();
 
   // กล่องสรุปเวลาทำงาน
-  y += 18;
+  y += 32;
   ctx.fillStyle = '#f1f5f9';
-  ctx.fillRect(innerLeft, y, innerWidth, 64);
+  ctx.fillRect(innerLeft, y, innerWidth, 114);
 
   const midX = innerLeft + innerWidth / 2;
   ctx.textAlign = 'left';
   ctx.fillStyle = '#475569';
-  ctx.font = '12px sans-serif';
-  ctx.fillText(isPartTime ? 'เวลาทำงานรวม' : 'จำนวนวันทำงาน', innerLeft + 18, y + 23);
-  ctx.fillText('เวลามาสายสะสม', midX + 14, y + 23);
+  ctx.font = '22px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillText(isPartTime ? 'เวลาทำงานรวม' : 'จำนวนวันทำงาน', innerLeft + 32, y + 42);
+  ctx.fillText('เวลามาสายสะสม', midX + 24, y + 42);
 
   ctx.fillStyle = '#0f172a';
-  ctx.font = 'bold 15px sans-serif';
+  ctx.font = 'bold 28px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText(
     isPartTime ? `${emp.hoursWorked} ชม. (${emp.daysWorked} วัน)` : `${emp.daysWorked} วัน`,
-    innerLeft + 18,
-    y + 47
+    innerLeft + 32,
+    y + 84
   );
   ctx.fillStyle = emp.lateMinutes > 0 ? '#ea580c' : '#0f172a';
-  ctx.fillText(`${emp.lateMinutes} นาที (฿${emp.late_penalty_rate || 0}/นาที)`, midX + 14, y + 47);
+  ctx.fillText(`${emp.lateMinutes} นาที (฿${emp.late_penalty_rate || 0}/นาที)`, midX + 24, y + 84);
 
   // รายการเงินได้ (+)
-  y += 92;
+  y += 164;
   ctx.textAlign = 'left';
   ctx.fillStyle = '#15803d';
-  ctx.font = 'bold 15px sans-serif';
+  ctx.font = 'bold 27px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText('รายการเงินได้ (+)', innerLeft, y);
 
-  y += 28;
+  y += 50;
+  const grossFormatted = `฿${Number(grossVal).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  })}`;
+  ctx.font = 'bold 27px -apple-system, BlinkMacSystemFont, sans-serif';
+  const grossW = ctx.measureText(grossFormatted).width;
+
   ctx.fillStyle = '#334155';
-  ctx.font = '14px sans-serif';
+  ctx.font = '25px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText(
     fitText(
       ctx,
       isPartTime
         ? `ค่าจ้างพื้นฐาน (${emp.hoursWorked} ชม. × ฿${emp.salary_rate})`
         : `ค่าจ้างพื้นฐาน (${emp.daysWorked} วัน × ฿${emp.salary_rate})`,
-      innerWidth - 150
+      innerWidth - grossW - 32
     ),
     innerLeft,
     y
   );
-  ctx.textAlign = 'right';
-  ctx.font = 'bold 15px sans-serif';
-  ctx.fillText(
-    `฿${Number(grossVal).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
-    innerRight,
-    y
-  );
+  ctx.fillStyle = '#0f172a';
+  ctx.font = 'bold 27px -apple-system, BlinkMacSystemFont, sans-serif';
+  drawRightTextSafe(ctx, grossFormatted, innerRight, y, 300);
 
   // รายการเงินหัก (-)
-  y += 34;
+  y += 62;
   ctx.textAlign = 'left';
   ctx.fillStyle = '#dc2626';
-  ctx.font = 'bold 15px sans-serif';
+  ctx.font = 'bold 27px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText('รายการเงินหัก (-)', innerLeft, y);
 
-  y += 28;
+  y += 50;
+  const lateFormatted = `-฿${Number(lateVal).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  })}`;
   ctx.fillStyle = '#334155';
-  ctx.font = '14px sans-serif';
+  ctx.font = '25px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText(`หักมาสาย (${emp.lateMinutes} นาที)`, innerLeft, y);
-  ctx.textAlign = 'right';
   ctx.fillStyle = lateVal > 0 ? '#dc2626' : '#64748b';
-  ctx.font = 'bold 15px sans-serif';
-  ctx.fillText(
-    `-฿${Number(lateVal).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
-    innerRight,
-    y
-  );
+  ctx.font = 'bold 27px -apple-system, BlinkMacSystemFont, sans-serif';
+  drawRightTextSafe(ctx, lateFormatted, innerRight, y, 300);
 
-  y += 28;
-  ctx.textAlign = 'left';
+  y += 50;
+  const advFormatted = `-฿${Number(advanceVal).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  })}`;
   ctx.fillStyle = '#334155';
-  ctx.font = '14px sans-serif';
+  ctx.font = '25px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText('หักเบิกเงินล่วงหน้า (อนุมัติแล้ว)', innerLeft, y);
-  ctx.textAlign = 'right';
   ctx.fillStyle = advanceVal > 0 ? '#dc2626' : '#64748b';
-  ctx.font = 'bold 15px sans-serif';
-  ctx.fillText(
-    `-฿${Number(advanceVal).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
-    innerRight,
-    y
-  );
+  ctx.font = 'bold 27px -apple-system, BlinkMacSystemFont, sans-serif';
+  drawRightTextSafe(ctx, advFormatted, innerRight, y, 300);
 
   // กล่องสรุปยอดรับสุทธิ
-  y += 30;
-  const netBoxH = 78;
+  y += 54;
+  const netBoxH = 140;
   ctx.fillStyle = '#ecfdf5';
   ctx.fillRect(innerLeft, y, innerWidth, netBoxH);
   ctx.strokeStyle = '#15803d';
-  ctx.lineWidth = 1.5;
+  ctx.lineWidth = 3;
   ctx.strokeRect(innerLeft, y, innerWidth, netBoxH);
 
   ctx.textAlign = 'left';
   ctx.fillStyle = '#065f46';
-  ctx.font = 'bold 15px sans-serif';
-  ctx.fillText('ยอดรับสุทธิ', innerLeft + 20, y + 32);
-  ctx.font = '13px sans-serif';
+  ctx.font = 'bold 28px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillText('ยอดรับสุทธิ', innerLeft + 34, y + 58);
+  ctx.font = '23px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillStyle = '#047857';
-  ctx.fillText(`ประจำเดือน ${selectedMonth}`, innerLeft + 20, y + 54);
+  ctx.fillText(`ประจำเดือน ${selectedMonth}`, innerLeft + 34, y + 98);
 
-  // ปรับขนาดตัวเลขยอดสุทธิอัตโนมัติถ้ายอดหลักแสน/ล้าน เพื่อไม่ให้ล้นกรอบขวาเด็ดขาด
   const netFormatted = `฿${Number(netVal).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2
   })}`;
-  let netFontSize = 26;
-  ctx.font = `bold ${netFontSize}px sans-serif`;
-  while (ctx.measureText(netFormatted).width > innerWidth - 170 && netFontSize > 16) {
-    netFontSize -= 1;
-    ctx.font = `bold ${netFontSize}px sans-serif`;
+  let netFontSize = 46;
+  ctx.font = `bold ${netFontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
+  while (ctx.measureText(netFormatted).width > innerWidth - 310 && netFontSize > 28) {
+    netFontSize -= 2;
+    ctx.font = `bold ${netFontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
   }
-  ctx.textAlign = 'right';
   ctx.fillStyle = '#15803d';
-  ctx.fillText(netFormatted, innerRight - 20, y + 48);
+  drawRightTextSafe(ctx, netFormatted, innerRight - 34, y + 86, innerWidth - 290);
 
   // วันที่ออกเอกสารด้านล่าง
-  ctx.textAlign = 'center';
+  const footerStr = `ออกเอกสารเมื่อ: ${new Date().toLocaleString('th-TH')}`;
   ctx.fillStyle = '#94a3b8';
-  ctx.font = '12px sans-serif';
-  ctx.fillText(`ออกเอกสารเมื่อ: ${new Date().toLocaleString('th-TH')}`, width / 2, height - cardMargin - 14);
+  ctx.font = '21px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.textAlign = 'left';
+  const footerW = ctx.measureText(footerStr).width;
+  ctx.fillText(footerStr, (width - footerW) / 2, height - cardMargin - 24);
 
   const safeName = (emp.name || 'Employee').replace(/\s+/g, '_');
   return {
@@ -378,43 +387,41 @@ export const exportPayrollTableImage = async ({
   footerRow,
   fileName = 'Payroll_Report.png'
 }) => {
-  const scale = 2;
-  const padding = 32;
-  const headerAreaHeight = 84;
-  const rowHeight = 40;
-  const footerHeight = footerRow ? 46 : 0;
+  const padding = 48;
+  const headerAreaHeight = 126;
+  const rowHeight = 60;
+  const footerHeight = footerRow ? 68 : 0;
 
   const colWidths = headers.map((h, colIdx) => {
-    if (colIdx === 0) return 52;
-    if (colIdx === 1) return 180;
-    return Math.max(105, h.length * 11 + 24);
+    if (colIdx === 0) return 78;
+    if (colIdx === 1) return 270;
+    return Math.max(160, h.length * 16 + 36);
   });
 
   const tableWidth = colWidths.reduce((a, b) => a + b, 0);
   const canvasWidth = tableWidth + padding * 2;
   const tableHeight = rowHeight * (rows.length + 1) + footerHeight;
-  const canvasHeight = headerAreaHeight + tableHeight + padding * 2 + 24;
+  const canvasHeight = headerAreaHeight + tableHeight + padding * 2 + 36;
 
   const canvas = document.createElement('canvas');
-  canvas.width = canvasWidth * scale;
-  canvas.height = canvasHeight * scale;
+  canvas.width = canvasWidth;
+  canvas.height = canvasHeight;
   const ctx = canvas.getContext('2d');
-  ctx.scale(scale, scale);
 
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, canvasWidth, canvasHeight);
 
   ctx.fillStyle = '#15803d';
-  ctx.fillRect(padding, padding, tableWidth, 68);
+  ctx.fillRect(padding, padding, tableWidth, 102);
 
   ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 18px sans-serif';
+  ctx.font = 'bold 27px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText(title, padding + 18, padding + 29);
+  ctx.fillText(title, padding + 26, padding + 44);
 
   ctx.fillStyle = '#dcfce7';
-  ctx.font = '13px sans-serif';
-  ctx.fillText(subtitle, padding + 18, padding + 51);
+  ctx.font = '20px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillText(subtitle, padding + 26, padding + 78);
 
   const tableTop = padding + headerAreaHeight;
 
@@ -425,14 +432,17 @@ export const exportPayrollTableImage = async ({
   headers.forEach((h, idx) => {
     const w = colWidths[idx];
     ctx.strokeStyle = '#cbd5e1';
-    ctx.lineWidth = 1;
+    ctx.lineWidth = 1.5;
     ctx.strokeRect(currentX, tableTop, w, rowHeight);
 
     ctx.fillStyle = '#1e293b';
-    ctx.font = 'bold 12px sans-serif';
-    ctx.textAlign = idx <= 1 ? 'left' : 'right';
-    const textX = idx <= 1 ? currentX + 10 : currentX + w - 10;
-    ctx.fillText(h, textX, tableTop + 25);
+    ctx.font = 'bold 18px -apple-system, BlinkMacSystemFont, sans-serif';
+    if (idx <= 1) {
+      ctx.textAlign = 'left';
+      ctx.fillText(h, currentX + 14, tableTop + 37);
+    } else {
+      drawRightTextSafe(ctx, h, currentX + w - 14, tableTop + 37, w - 24);
+    }
     currentX += w;
   });
 
@@ -445,7 +455,7 @@ export const exportPayrollTableImage = async ({
     row.forEach((cell, cIdx) => {
       const w = colWidths[cIdx];
       ctx.strokeStyle = '#cbd5e1';
-      ctx.lineWidth = 1;
+      ctx.lineWidth = 1.5;
       ctx.strokeRect(x, y, w, rowHeight);
 
       const cellStr = String(cell ?? '-');
@@ -455,10 +465,16 @@ export const exportPayrollTableImage = async ({
           : cellStr.startsWith('-') && cellStr.length > 1
           ? '#dc2626'
           : '#334155';
-      ctx.font = cIdx === 1 || cIdx === row.length - 1 ? 'bold 12px sans-serif' : '12px sans-serif';
-      ctx.textAlign = cIdx <= 1 ? 'left' : 'right';
-      const textX = cIdx <= 1 ? x + 10 : x + w - 10;
-      ctx.fillText(cellStr, textX, y + 25);
+      ctx.font =
+        cIdx === 1 || cIdx === row.length - 1
+          ? 'bold 18px -apple-system, BlinkMacSystemFont, sans-serif'
+          : '18px -apple-system, BlinkMacSystemFont, sans-serif';
+      if (cIdx <= 1) {
+        ctx.textAlign = 'left';
+        ctx.fillText(fitText(ctx, cellStr, w - 24), x + 14, y + 37);
+      } else {
+        drawRightTextSafe(ctx, cellStr, x + w - 14, y + 37, w - 24);
+      }
       x += w;
     });
   });
@@ -472,23 +488,26 @@ export const exportPayrollTableImage = async ({
     footerRow.forEach((cell, cIdx) => {
       const w = colWidths[cIdx];
       ctx.strokeStyle = '#15803d';
-      ctx.lineWidth = 1.2;
+      ctx.lineWidth = 2;
       ctx.strokeRect(fx, fy, w, footerHeight);
 
       ctx.fillStyle = '#065f46';
-      ctx.font = 'bold 13px sans-serif';
-      ctx.textAlign = cIdx <= 1 ? 'left' : 'right';
-      const textX = cIdx <= 1 ? fx + 10 : fx + w - 10;
-      ctx.fillText(String(cell ?? ''), textX, fy + 28);
+      ctx.font = 'bold 20px -apple-system, BlinkMacSystemFont, sans-serif';
+      const cellStr = String(cell ?? '');
+      if (cIdx <= 1) {
+        ctx.textAlign = 'left';
+        ctx.fillText(cellStr, fx + 14, fy + 42);
+      } else {
+        drawRightTextSafe(ctx, cellStr, fx + w - 14, fy + 42, w - 24);
+      }
       fx += w;
     });
   }
 
   ctx.fillStyle = '#94a3b8';
-  ctx.font = '11px sans-serif';
-  ctx.textAlign = 'right';
-  const printedAt = new Date().toLocaleString('th-TH');
-  ctx.fillText(`สร้างรายงานเมื่อ: ${printedAt}`, padding + tableWidth, canvasHeight - 10);
+  ctx.font = '17px -apple-system, BlinkMacSystemFont, sans-serif';
+  const printedAt = `สร้างรายงานเมื่อ: ${new Date().toLocaleString('th-TH')}`;
+  drawRightTextSafe(ctx, printedAt, padding + tableWidth, canvasHeight - 14, tableWidth);
 
   await downloadDataUrl(canvas.toDataURL('image/png'), fileName);
 };
