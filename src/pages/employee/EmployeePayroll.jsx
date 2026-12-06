@@ -3,13 +3,14 @@ import { supabase, setActiveShopId } from '../../services/supabaseClient';
 import {
   ArrowLeft, Calendar, Clock, CheckCircle2,
   Banknote, FileText, X, ChevronDown,
-  Home, Wallet, User, ChevronRight, FileCheck, Eye
+  Home, Wallet, User, ChevronRight, FileCheck, Eye, Download
 } from 'lucide-react';
 import {
   calculateLateMinutes,
   calculateEntryHours,
   toLocalDateStr,
-  generateEmployeePayslipDataUrl
+  generateEmployeePayslipDataUrl,
+  downloadDataUrl
 } from '../admin/payroll/payrollHelpers';
 import PayslipImagePreviewModal from '../admin/payroll/PayslipImagePreviewModal';
 
@@ -762,12 +763,25 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
               </div>
 
               {selectedSlip.transfer_slip_url ? (
-                <div className="border rounded-2xl p-2 bg-gray-50 text-center">
+                <div className="border rounded-2xl p-3 bg-gray-50 text-center space-y-2.5">
                   <img
                     src={selectedSlip.transfer_slip_url}
                     alt="สลิปโอนเงิน"
                     className="w-full max-h-72 sm:max-h-80 object-contain rounded-xl mx-auto shadow-sm"
                   />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadDataUrl(
+                        selectedSlip.transfer_slip_url,
+                        `TransferSlip_${selectedSlip.month || 'Payment'}.png`
+                      )
+                    }
+                    className="px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 text-[#15803d] border border-emerald-200 rounded-xl text-xs font-bold inline-flex items-center space-x-1.5 shadow-xs transition active:scale-95 cursor-pointer"
+                  >
+                    <Download size={14} />
+                    <span>บันทึกรูปสลิปโอนเงิน</span>
+                  </button>
                 </div>
               ) : (
                 <div className="py-8 text-center text-xs sm:text-sm text-gray-400 italic bg-gray-50 rounded-2xl border">

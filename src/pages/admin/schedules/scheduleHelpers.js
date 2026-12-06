@@ -1,4 +1,5 @@
 import { supabase } from '../../../services/supabaseClient';
+import { downloadDataUrl } from '../payroll/payrollHelpers';
 
 export const SHIFT_COLOR_PALETTE = [
   {
@@ -313,8 +314,8 @@ function wrapTextLines(ctx, text, maxWidth, maxLines = 2) {
   return lines.slice(0, maxLines);
 }
 
-// สร้างและดาวน์โหลดรูปตารางกะรายเดือน (PNG) หรือส่งกลับเป็น dataUrl เพื่อแสดงตัวอย่างก่อนโหลด
-export function exportScheduleToPng({
+// สร้างและดาวน์โหลดรูปตารางกะรายเดือน (PNG) รองรับ iOS iPhone & Android 100%
+export async function exportScheduleToPng({
   summaryMonth,
   shopName,
   employees,
@@ -535,8 +536,5 @@ export function exportScheduleToPng({
     return { dataUrl, fileName };
   }
 
-  const link = document.createElement('a');
-  link.download = fileName;
-  link.href = dataUrl;
-  link.click();
+  await downloadDataUrl(dataUrl, fileName);
 }

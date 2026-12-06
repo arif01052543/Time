@@ -10,7 +10,8 @@ import {
   calculateLateMinutes,
   calculateEntryHours,
   toLocalDateStr,
-  generateEmployeePayslipDataUrl
+  generateEmployeePayslipDataUrl,
+  downloadDataUrl
 } from './payroll/payrollHelpers';
 import PayrollPayslipModal from './payroll/PayrollPayslipModal';
 import PayrollSummaryReportModal from './payroll/PayrollSummaryReportModal';
@@ -292,14 +293,9 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
     }
   };
 
-  const handleDownloadQR = (url, empName) => {
+  const handleDownloadQR = async (url, empName) => {
     if (!url) return;
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `QR_Code_${empName || 'Payment'}.png`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    await downloadDataUrl(url, `QR_Code_${empName || 'Payment'}.png`);
   };
 
   const handleConfirmPayment = async () => {

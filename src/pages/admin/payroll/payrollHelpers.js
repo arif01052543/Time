@@ -52,15 +52,67 @@ export const toLocalDateStr = (isoStr) => {
   return new Date(d.getTime() - offset).toISOString().slice(0, 10);
 };
 
-// สั่งดาวน์โหลดไฟล์รูปภาพจาก Data URL
-export const downloadDataUrl = (dataUrl, fileName) => {
+// แปลง Data URL หรือ URL รูปภาพเป็น Blob
+const sourceToBlob = async (src) => {
+  const res = await fetch(src);
+  if (!res.ok) throw new Error('ไม่สามารถโหลดไฟล์รูปภาพได้');
+  return await res.blob();
+};
+
+// สั่งบันทึกรูปภาพ (รองรับ iPhone iOS PWA, Android และคอมพิวเตอร์ 100%)
+export const downloadDataUrl = async (dataUrl, fileName = 'TimeTrack_Image.png') => {
   if (!dataUrl) return;
-  const link = document.createElement('a');
-  link.download = fileName;
-  link.href = dataUrl;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
+
+  const isIOS =
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isMobile = isIOS || /Android/i.test(navigator.userAgent);
+
+  try {
+    const blob = await sourceToBlob(dataUrl);
+    const mimeType = blob.type || 'image/png';
+    const file = new File([blob], fileName, { type: mimeType });
+
+    // 1. บนมือถือ (iPhone / Android): ใช้ Share Sheet ของเครื่อง -> กด "บันทึกรูปภาพ" เข้า Photos ได้ทันที
+    if (isMobile && navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({
+        files: [file],
+        title: fileName
+      });
+      return;
+    }
+
+    // 2. บนคอมพิวเตอร์ หรือเบราว์เซอร์ที่ดาวน์โหลดตรงได้
+    const blobUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+
+    // 3. Fallback สำหรับ iOS รุ่นเก่าที่ไม่รองรับ Web Share API
+    if (isIOS) {
+      window.open(blobUrl, '_blank');
+    }
+
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+  } catch (err) {
+    if (err?.name === 'AbortError') return;
+    console.error('Download image error:', err);
+
+    // Fallback สุดท้ายกรณีติด CORS หรือข้อจำกัดเบราว์เซอร์
+    if (isIOS) {
+      window.open(dataUrl, '_blank');
+    } else {
+      const link = document.createElement('a');
+      link.download = fileName;
+      link.href = dataUrl;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    }
+  }
 };
 
 // ช่วยตัดข้อความถ้ายาวเกินความกว้างที่กำหนดบน Canvas
@@ -316,7 +368,7 @@ export const generateEmployeePayslipDataUrl = ({
 };
 
 // วาดตารางเงินเดือนเสมือน Excel ลงบน Canvas และดาวน์โหลดเป็นรูปภาพ PNG ความละเอียดสูง
-export const exportPayrollTableImage = ({
+export const exportPayrollTableImage = async ({
   title,
   subtitle,
   headers,
@@ -436,5 +488,5 @@ export const exportPayrollTableImage = ({
   const printedAt = new Date().toLocaleString('th-TH');
   ctx.fillText(`สร้างรายงานเมื่อ: ${printedAt}`, padding + tableWidth, canvasHeight - 10);
 
-  downloadDataUrl(canvas.toDataURL('image/png'), fileName);
+  await downloadDataUrl(canvas.toDataURL('image/png'), fileName);
 };

@@ -21,6 +21,7 @@ import {
   getShiftColorStyle,
   exportScheduleToPng
 } from './scheduleHelpers';
+import { downloadDataUrl } from '../payroll/payrollHelpers';
 
 export default function ScheduleSummaryTab({
   selectedBranch,
@@ -128,14 +129,14 @@ export default function ScheduleSummaryTab({
   const monthDaysArray = Array.from({ length: daysInSummaryMonth }, (_, i) => i + 1);
 
   // เปิด Popup แสดงตัวอย่างรูปตารางกะก่อนโหลด
-  const handleOpenSchedulePreview = () => {
+  const handleOpenSchedulePreview = async () => {
     if (employees.length === 0) {
       alert('ยังไม่มีข้อมูลพนักงานในตาราง');
       return;
     }
     setExportingImage(true);
     try {
-      const result = exportScheduleToPng({
+      const result = await exportScheduleToPng({
         summaryMonth,
         shopName: selectedBranch?.shop_name,
         employees,
@@ -153,14 +154,12 @@ export default function ScheduleSummaryTab({
     }
   };
 
-  const handleConfirmDownloadImage = () => {
+  const handleConfirmDownloadImage = async () => {
     if (!previewScheduleImage?.dataUrl) return;
-    const link = document.createElement('a');
-    link.download = previewScheduleImage.fileName || `ตารางกะ_${summaryMonth}.png`;
-    link.href = previewScheduleImage.dataUrl;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    await downloadDataUrl(
+      previewScheduleImage.dataUrl,
+      previewScheduleImage.fileName || `ตารางกะ_${summaryMonth}.png`
+    );
   };
 
   return (
@@ -551,7 +550,7 @@ export default function ScheduleSummaryTab({
                         </td>
                       )}
 
-                      {/* ช่องใส่กะสี่เหลี่ยมขนาดใหญ่เท่ากันทุกช่อง (w-20 h-16 / sm:w-24 sm:h-20) */}
+                      {/* ช่องใส่กะสี่เหลี่ยมขนาดใหญ่เท่ากันทุกช่อง */}
                       {monthDaysArray.map((day) => {
                         const dStr = `${summaryMonth}-${String(day).padStart(2, '0')}`;
                         const item = rowByDate[dStr];
@@ -614,18 +613,18 @@ export default function ScheduleSummaryTab({
         </div>
       </div>
 
-      {/* 4. Popup แสดงตัวอย่างรูปตารางกะก่อนดาวน์โหลด (Responsive เต็มแผ่นพอดีหน้าจอทุกขนาด) */}
+      {/* 4. Popup แสดงตัวอย่างรูปตารางกะก่อนดาวน์โหลด (รองรับ iPhone iOS & Android 100%) */}
       {previewScheduleImage && (
         <div
           onClick={() => setPreviewScheduleImage(null)}
-          className="fixed inset-0 bg-black/75 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200"
+          className="fixed inset-0 bg-black/75 backdrop-blur-sm flex justify-center items-center p-3 sm:p-5 z-50 animate-in fade-in duration-200 overflow-y-auto"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="bg-white w-full max-w-4xl rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden text-left"
+            className="bg-white w-full max-w-4xl rounded-3xl shadow-2xl flex flex-col max-h-[92dvh] overflow-hidden text-left my-auto"
           >
             {/* Header Popup */}
-            <div className="p-4 px-5 border-b flex items-center justify-between gap-2 bg-white shrink-0">
+            <div className="p-3.5 sm:p-4 px-4 sm:px-5 border-b flex items-center justify-between gap-2 bg-white shrink-0">
               <div className="flex items-center space-x-2.5 min-w-0 text-left">
                 <div className="w-8 h-8 bg-emerald-100 text-[#15803d] rounded-xl flex items-center justify-center shrink-0">
                   <ImageIcon size={17} />
@@ -649,22 +648,22 @@ export default function ScheduleSummaryTab({
               </button>
             </div>
 
-            {/* พื้นที่แสดงรูปตัวอย่าง (ย่อพอดีความกว้างหน้าจอทั้งแผ่น) */}
-            <div className="p-3 sm:p-5 bg-slate-100 overflow-y-auto flex-1 flex flex-col items-center justify-center">
+            {/* พื้นที่แสดงรูปตัวอย่าง */}
+            <div className="p-3 sm:p-5 bg-slate-100 overflow-y-auto flex-1 flex flex-col items-center justify-center min-h-0">
               <div className="w-full rounded-2xl overflow-hidden shadow-lg border border-gray-200 bg-white">
                 <img
                   src={previewScheduleImage.dataUrl}
                   alt="ตัวอย่างตารางกะรายเดือน"
-                  className="w-full h-auto max-h-[60vh] object-contain block mx-auto"
+                  className="w-full h-auto max-h-[60dvh] object-contain block mx-auto"
                 />
               </div>
-              <p className="text-[11px] text-gray-500 mt-2.5 text-center">
+              <p className="text-[11px] text-gray-500 mt-2.5 text-center shrink-0">
                 ตรวจสอบความถูกต้องของตารางกะทั้งเดือนก่อนกดบันทึกรูปภาพ
               </p>
             </div>
 
             {/* Footer ปุ่มปิด และ ปุ่มบันทึกรูป */}
-            <div className="p-4 bg-white border-t flex items-center gap-2.5 shrink-0">
+            <div className="p-3.5 sm:p-4 bg-white border-t flex items-center gap-2.5 shrink-0">
               <button
                 type="button"
                 onClick={() => setPreviewScheduleImage(null)}
