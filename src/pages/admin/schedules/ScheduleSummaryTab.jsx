@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Layers,
   Download,
@@ -126,7 +126,20 @@ export default function ScheduleSummaryTab({
 
   const [sumYear, sumMonthNum] = summaryMonth.split('-').map(Number);
   const daysInSummaryMonth = new Date(sumYear, sumMonthNum, 0).getDate();
-  const monthDaysArray = Array.from({ length: daysInSummaryMonth }, (_, i) => i + 1);
+  const monthDaysArray = useMemo(
+    () => Array.from({ length: daysInSummaryMonth }, (_, i) => i + 1),
+    [daysInSummaryMonth]
+  );
+
+  // จัดกลุ่มข้อมูลกะล่วงหน้าเป็น Map (employee_id -> work_date -> row) ลดการวนลูปซ้ำเวลาเรนเดอร์
+  const scheduleMapByEmp = useMemo(() => {
+    const map = {};
+    (monthSchedules || []).forEach((r) => {
+      if (!map[r.employee_id]) map[r.employee_id] = {};
+      map[r.employee_id][r.work_date] = r;
+    });
+    return map;
+  }, [monthSchedules]);
 
   // เปิด Popup แสดงตัวอย่างรูปตารางกะก่อนโหลด
   const handleOpenSchedulePreview = async () => {
@@ -473,9 +486,7 @@ export default function ScheduleSummaryTab({
                 </tr>
               ) : (
                 employees.map((emp) => {
-                  const empMonthRows = monthSchedules.filter((s) => s.employee_id === emp.id);
-                  const rowByDate = {};
-                  empMonthRows.forEach((r) => { rowByDate[r.work_date] = r; });
+                  const rowByDate = scheduleMapByEmp[emp.id] || {};
 
                   let offCount = 0;
                   let workCount = 0;

@@ -5,6 +5,63 @@ import {
   CheckCircle2, UserPlus, Upload, Clock, LogIn, Store, Lock, Search
 } from 'lucide-react';
 
+// ยิงคำสั่ง Supabase ซ้ำอัตโนมัติกรณีสัญญาณเน็ตบนมือถือ/iOS สะดุดชั่วขณะ
+const runWithRetry = async (fn, retries = 2, delayMs = 600) => {
+  let lastError;
+  for (let i = 0; i <= retries; i++) {
+    try {
+      const result = await fn();
+      if (result?.error) {
+        const msg = String(result.error.message || '');
+        if ((msg.includes('Load failed') || msg.includes('Failed to fetch') || msg.includes('NetworkError')) && i < retries) {
+          await new Promise((r) => setTimeout(r, delayMs * (i + 1)));
+          continue;
+        }
+      }
+      return result;
+    } catch (err) {
+      lastError = err;
+      const msg = String(err?.message || err || '');
+      if ((msg.includes('Load failed') || msg.includes('Failed to fetch') || msg.includes('NetworkError')) && i < retries) {
+        await new Promise((r) => setTimeout(r, delayMs * (i + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError;
+};
+
+// บีบอัดรูปภาพก่อนแปลงเป็น Base64 ป้องกันไฟล์ใหญ่จากกล้องมือถือจนส่งไม่ผ่าน
+const compressImageFile = (file, maxWidth = 540, quality = 0.8) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const img = new window.Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxWidth / img.width);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.onerror = reject;
+      img.src = event.target.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+
+const formatFriendlyError = (err) => {
+  const msg = String(err?.message || err || '');
+  if (msg.includes('Load failed') || msg.includes('Failed to fetch') || msg.includes('NetworkError')) {
+    return 'การเชื่อมต่ออินเทอร์เน็ตขัดข้อง กรุณาตรวจสอบสัญญาณแล้วลองกดส่งใหม่อีกครั้ง';
+  }
+  return msg;
+};
+
 export default function EmployeeRegister({ initialShopId, onBack, onRegisterSuccess }) {
   const [lockedShop, setLockedShop] = useState(null);
   const [shopCodeInput, setShopCodeInput] = useState('');
@@ -57,11 +114,13 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
     setShopError('');
     setActiveShopId(cleanId);
     try {
-      const { data, error } = await supabase
-        .from('shops')
-        .select('id, shop_name, default_flexible_shift, default_work_start, default_work_end, default_off_day')
-        .eq('id', cleanId)
-        .single();
+      const { data, error } = await runWithRetry(() =>
+        supabase
+          .from('shops')
+          .select('id, shop_name, default_flexible_shift, default_work_start, default_work_end, default_off_day')
+          .eq('id', cleanId)
+          .single()
+      );
 
       if (error || !data) {
         setActiveShopId('');
@@ -81,15 +140,26 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
       setActiveShopId('');
       setLockedShop(null);
       setFormData(prev => ({ ...prev, shop_id: '' }));
-      setShopError('ไม่พบรหัสร้านนี้ในระบบ');
+      const msg = String(err?.message || '');
+      setShopError(
+        msg.includes('Load failed') || msg.includes('Failed to fetch')
+          ? 'สัญญาณอินเทอร์เน็ตขัดข้อง กรุณากดตรวจสอบร้านอีกครั้ง'
+          : 'ไม่พบรหัสร้านนี้ในระบบ'
+      );
     } finally {
       setShopLoading(false);
     }
   };
 
-  const handleFileUpload = (e, fieldName) => {
-    const file = e.target.files[0];
-    if (file) {
+  const handleFileUpload = async (e, fieldName) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      // QR Code เก็บความคมชัดสูงกว่าเล็กน้อย (640px) ส่วนรูปโปรไฟล์ย่อที่ 480px
+      const targetWidth = fieldName === 'qr_code_url' ? 640 : 480;
+      const compressedDataUrl = await compressImageFile(file, targetWidth, 0.82);
+      setFormData(prev => ({ ...prev, [fieldName]: compressedDataUrl }));
+    } catch {
       const reader = new FileReader();
       reader.onloadend = () => {
         setFormData(prev => ({ ...prev, [fieldName]: reader.result }));
@@ -100,6 +170,8 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (loading) return;
+
     if (!lockedShop || !formData.shop_id) {
       alert('กรุณาระบุรหัสร้านและกดตรวจสอบร้านก่อนลงทะเบียน');
       return;
@@ -115,10 +187,12 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
     setActiveShopId(lockedShop.id);
     try {
       // เช็กเบอร์โทรศัพท์ซ้ำทั้งระบบ เพื่อกันล็อกอินชนกันข้ามร้าน
-      const { data: dupPhone, error: phoneErr } = await supabase
-        .from('users')
-        .select('id')
-        .eq('pin_code', cleanPhone);
+      const { data: dupPhone, error: phoneErr } = await runWithRetry(() =>
+        supabase
+          .from('users')
+          .select('id')
+          .eq('pin_code', cleanPhone)
+      );
 
       if (phoneErr) throw phoneErr;
       if (dupPhone && dupPhone.length > 0) {
@@ -132,9 +206,16 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
       const defaultOff = lockedShop?.default_off_day || 'ไม่มีวันหยุด';
 
       const payload = {
-        ...formData,
+        name: formData.name.trim(),
         pin_code: cleanPhone,
+        position: formData.position.trim() || 'พนักงานทั่วไป',
+        employment_type: formData.employment_type,
         shop_id: lockedShop.id,
+        bank_name: formData.bank_name,
+        bank_account_no: formData.bank_account_no,
+        bank_account_name: formData.bank_account_name,
+        qr_code_url: formData.qr_code_url || null,
+        avatar_url: formData.avatar_url || null,
         id_card_last4: cleanPhone.slice(-4) || '0000',
         role: 'employee',
         status: 'pending',
@@ -146,12 +227,14 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
         off_day: defaultOff
       };
 
-      const { error } = await supabase.from('users').insert([payload]);
+      const { error } = await runWithRetry(() =>
+        supabase.from('users').insert([payload])
+      );
       if (error) throw error;
 
       setIsSubmitted(true);
     } catch (err) {
-      alert('เกิดข้อผิดพลาดในการลงทะเบียน: ' + err.message);
+      alert('เกิดข้อผิดพลาดในการลงทะเบียน: ' + formatFriendlyError(err));
     } finally {
       setLoading(false);
     }

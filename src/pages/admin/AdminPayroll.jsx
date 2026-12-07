@@ -17,6 +17,9 @@ import PayrollPayslipModal from './payroll/PayrollPayslipModal';
 import PayrollSummaryReportModal from './payroll/PayrollSummaryReportModal';
 import PayslipImagePreviewModal from './payroll/PayslipImagePreviewModal';
 
+// แคชข้อมูลชั่วคราวในหน่วยความจำ เพื่อให้สลับแท็บกลับมาแสดงผลได้ทันทีโดยไม่ต้องรอหน้าขาว
+const payrollCache = {};
+
 export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
   const [employees, setEmployees] = useState([]);
   const [filterType, setFilterType] = useState('full_time'); // 'full_time' | 'part_time'
@@ -112,29 +115,142 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
     if (selectedBranch?.id) {
       setActiveShopId(selectedBranch.id);
     }
-    fetchPayrollData();
-    fetchPaidHistory();
+    loadAllPayrollData();
   }, [selectedBranch, selectedMonth, selectedPeriod, customStart, customEnd]);
 
-  const fetchPaidHistory = async () => {
+  // ดึงข้อมูลทั้งหมดพร้อมกันในรอบเดียว (4 Queries แบบไม่ดึงรูป Base64 ขนาดใหญ่)
+  const loadAllPayrollData = async () => {
     if (!selectedBranch?.id) {
+      setEmployees([]);
       setPaidRecords({});
+      setLoading(false);
       return;
     }
 
-    try {
-      const periodKey = getActivePeriodKey();
-      const { data, error } = await supabase
-        .from('payrolls')
-        .select('*')
-        .eq('month', selectedMonth)
-        .eq('period', periodKey)
-        .eq('shop_id', selectedBranch.id);
+    const periodKey = getActivePeriodKey();
+    const cacheKey = `${selectedBranch.id}_${selectedMonth}_${periodKey}`;
 
-      if (error) throw error;
+    if (payrollCache[cacheKey]) {
+      setEmployees(payrollCache[cacheKey].employees);
+      setPaidRecords(payrollCache[cacheKey].paidRecords);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+
+    try {
+      const { start, end } = getDateRange();
+      const startIso = start.toISOString();
+      const endIso = end.toISOString();
+      const startDateStr = toLocalDateStr(startIso);
+      const endDateStr = toLocalDateStr(endIso);
+
+      // ยิง 4 ตารางพร้อมกันทีเดียว (ไม่ดึง qr_code_url และ transfer_slip_url จนกว่าจะกดเปิด Modal)
+      const [empRes, schedRes, timeRes, advRes, paidRes] = await Promise.all([
+        supabase
+          .from('users')
+          .select('id, name, position, employment_type, salary_rate, late_penalty_rate, work_start, bank_name, bank_account_no, bank_account_name, avatar_url, status')
+          .eq('role', 'employee')
+          .eq('shop_id', selectedBranch.id),
+        supabase
+          .from('employee_schedules')
+          .select('employee_id, work_date, start_time, is_off_day')
+          .eq('shop_id', selectedBranch.id)
+          .gte('work_date', startDateStr)
+          .lte('work_date', endDateStr),
+        supabase
+          .from('time_entries')
+          .select('user_id, clock_in, clock_out, created_at')
+          .eq('shop_id', selectedBranch.id)
+          .gte('created_at', startIso)
+          .lte('created_at', endIso),
+        supabase
+          .from('advances')
+          .select('user_id, amount')
+          .eq('shop_id', selectedBranch.id)
+          .eq('status', 'approved')
+          .gte('created_at', startIso)
+          .lte('created_at', endIso),
+        supabase
+          .from('payrolls')
+          .select('id, user_id, created_at, gross_amount, late_penalty, advance_deduction, net_amount')
+          .eq('month', selectedMonth)
+          .eq('period', periodKey)
+          .eq('shop_id', selectedBranch.id)
+      ]);
+
+      if (empRes.error) throw empRes.error;
+
+      // จัดกลุ่มข้อมูลลง Map ในหน่วยความจำ (เร็วระดับ O(1))
+      const scheduleMap = {};
+      (schedRes.data || []).forEach((s) => {
+        scheduleMap[`${s.employee_id}_${s.work_date}`] = s;
+      });
+
+      const entriesByUser = {};
+      (timeRes.data || []).forEach((entry) => {
+        if (!entriesByUser[entry.user_id]) entriesByUser[entry.user_id] = [];
+        entriesByUser[entry.user_id].push(entry);
+      });
+
+      const advancesByUser = {};
+      (advRes.data || []).forEach((adv) => {
+        if (!advancesByUser[adv.user_id]) advancesByUser[adv.user_id] = [];
+        advancesByUser[adv.user_id].push(adv);
+      });
+
+      const updatedEmps = (empRes.data || []).map((emp) => {
+        const entries = entriesByUser[emp.id] || [];
+        const advances = advancesByUser[emp.id] || [];
+        const daysWorked = entries.length;
+
+        let totalLateMinutes = 0;
+        let rawHoursWorked = 0;
+        let incompleteShifts = 0;
+
+        entries.forEach((entry) => {
+          const clockInStr = entry.clock_in || entry.created_at;
+          const workDate = toLocalDateStr(clockInStr);
+          const daySched = scheduleMap[`${emp.id}_${workDate}`];
+          const effectiveStart = daySched?.start_time || emp.work_start || '16:00';
+
+          totalLateMinutes += calculateLateMinutes(clockInStr, effectiveStart);
+
+          const { hours, isIncomplete } = calculateEntryHours(entry);
+          rawHoursWorked += hours;
+          if (isIncomplete) incompleteShifts += 1;
+        });
+
+        const hoursWorked = Number(rawHoursWorked.toFixed(2));
+        const approvedAdvancesCount = advances.length;
+        const totalAdvances = advances.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+
+        const rate = Number(emp.salary_rate) || 0;
+        const isPartTime = emp.employment_type === 'part_time';
+
+        const gross = isPartTime
+          ? Number((hoursWorked * rate).toFixed(2))
+          : Number((daysWorked * rate).toFixed(2));
+
+        const latePenalty = Number((totalLateMinutes * (Number(emp.late_penalty_rate) || 0)).toFixed(2));
+        const net = Math.max(0, Number((gross - latePenalty - totalAdvances).toFixed(2)));
+
+        return {
+          ...emp,
+          daysWorked,
+          hoursWorked,
+          incompleteShifts,
+          lateMinutes: totalLateMinutes,
+          latePenalty,
+          grossSalary: gross,
+          advanceDeduction: totalAdvances,
+          approvedAdvancesCount,
+          netSalary: net
+        };
+      });
 
       const recordMap = {};
-      (data || []).forEach((item) => {
+      (paidRes.data || []).forEach((item) => {
         recordMap[item.user_id] = {
           id: item.id,
           paidAt: item.created_at,
@@ -142,116 +258,17 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
           latePenalty: Number(item.late_penalty || 0),
           advanceDeduction: Number(item.advance_deduction || 0),
           finalNet: Number(item.net_amount || 0),
-          transferSlip: item.transfer_slip_url
+          transferSlip: null
         };
       });
-      setPaidRecords(recordMap);
-    } catch (err) {
-      console.error('Error fetching paid history:', err);
-    }
-  };
 
-  const fetchPayrollData = async () => {
-    if (!selectedBranch?.id) {
-      setEmployees([]);
-      setLoading(false);
-      return;
-    }
-
-    setLoading(true);
-    try {
-      const { start, end } = getDateRange();
-      const startDateStr = toLocalDateStr(start.toISOString());
-      const endDateStr = toLocalDateStr(end.toISOString());
-
-      const { data: empList, error: empErr } = await supabase
-        .from('users')
-        .select('*')
-        .eq('role', 'employee')
-        .eq('shop_id', selectedBranch.id);
-      if (empErr) throw empErr;
-
-      const { data: schedulesData } = await supabase
-        .from('employee_schedules')
-        .select('employee_id, work_date, start_time, is_off_day')
-        .eq('shop_id', selectedBranch.id)
-        .gte('work_date', startDateStr)
-        .lte('work_date', endDateStr);
-
-      const scheduleMap = {};
-      (schedulesData || []).forEach((s) => {
-        scheduleMap[`${s.employee_id}_${s.work_date}`] = s;
-      });
-
-      const updatedEmps = await Promise.all(
-        (empList || []).map(async (emp) => {
-          const { data: timeEntries } = await supabase
-            .from('time_entries')
-            .select('*')
-            .eq('user_id', emp.id)
-            .eq('shop_id', selectedBranch.id)
-            .gte('created_at', start.toISOString())
-            .lte('created_at', end.toISOString());
-
-          const { data: advances } = await supabase
-            .from('advances')
-            .select('amount')
-            .eq('user_id', emp.id)
-            .eq('shop_id', selectedBranch.id)
-            .eq('status', 'approved')
-            .gte('created_at', start.toISOString())
-            .lte('created_at', end.toISOString());
-
-          const entries = timeEntries || [];
-          const daysWorked = entries.length;
-
-          let totalLateMinutes = 0;
-          let rawHoursWorked = 0;
-          let incompleteShifts = 0;
-
-          entries.forEach((entry) => {
-            const clockInStr = entry.clock_in || entry.check_in || entry.in_time || entry.created_at;
-            const workDate = toLocalDateStr(clockInStr);
-            const daySched = scheduleMap[`${emp.id}_${workDate}`];
-            const effectiveStart = daySched?.start_time || emp.work_start || '16:00';
-
-            totalLateMinutes += calculateLateMinutes(clockInStr, effectiveStart);
-
-            const { hours, isIncomplete } = calculateEntryHours(entry);
-            rawHoursWorked += hours;
-            if (isIncomplete) incompleteShifts += 1;
-          });
-
-          const hoursWorked = Number(rawHoursWorked.toFixed(2));
-          const approvedAdvancesCount = (advances || []).length;
-          const totalAdvances = (advances || []).reduce((sum, item) => sum + Number(item.amount || 0), 0);
-
-          const rate = Number(emp.salary_rate) || 0;
-          const isPartTime = emp.employment_type === 'part_time';
-
-          const gross = isPartTime
-            ? Number((hoursWorked * rate).toFixed(2))
-            : Number((daysWorked * rate).toFixed(2));
-
-          const latePenalty = Number((totalLateMinutes * (Number(emp.late_penalty_rate) || 0)).toFixed(2));
-          const net = Math.max(0, Number((gross - latePenalty - totalAdvances).toFixed(2)));
-
-          return {
-            ...emp,
-            daysWorked,
-            hoursWorked,
-            incompleteShifts,
-            lateMinutes: totalLateMinutes,
-            latePenalty,
-            grossSalary: gross,
-            advanceDeduction: totalAdvances,
-            approvedAdvancesCount,
-            netSalary: net
-          };
-        })
-      );
+      payrollCache[cacheKey] = {
+        employees: updatedEmps,
+        paidRecords: recordMap
+      };
 
       setEmployees(updatedEmps);
+      setPaidRecords(recordMap);
     } catch (err) {
       console.error('Error calculating payroll:', err);
     } finally {
@@ -259,11 +276,51 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
     }
   };
 
-  const handleOpenModal = (emp) => {
+  // ดึง QR Code และสลิปโอนเงินเฉพาะของพนักงานที่กดเปิด Modal
+  const handleOpenModal = async (emp) => {
     setSelectedEmp(emp);
     const paidInfo = paidRecords[emp.id];
     setTransferSlip(paidInfo?.transferSlip || null);
     setShowPayslipModal(true);
+
+    try {
+      const promises = [];
+      if (!emp.qr_code_url) {
+        promises.push(
+          supabase
+            .from('users')
+            .select('qr_code_url')
+            .eq('id', emp.id)
+            .single()
+            .then(({ data }) => {
+              if (data?.qr_code_url) {
+                setSelectedEmp((prev) => (prev && prev.id === emp.id ? { ...prev, qr_code_url: data.qr_code_url } : prev));
+              }
+            })
+        );
+      }
+      if (paidInfo?.id && !paidInfo.transferSlip) {
+        promises.push(
+          supabase
+            .from('payrolls')
+            .select('transfer_slip_url')
+            .eq('id', paidInfo.id)
+            .single()
+            .then(({ data }) => {
+              if (data?.transfer_slip_url) {
+                setTransferSlip(data.transfer_slip_url);
+                setPaidRecords((prev) => ({
+                  ...prev,
+                  [emp.id]: { ...prev[emp.id], transferSlip: data.transfer_slip_url }
+                }));
+              }
+            })
+        );
+      }
+      await Promise.all(promises);
+    } catch (err) {
+      console.error('Error loading slip details:', err);
+    }
   };
 
   // เปิดหน้าต่างแสดงตัวอย่างรูปสลิปเงินเดือนรายบุคคลก่อนบันทึก
@@ -304,11 +361,12 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
     setActiveShopId(selectedBranch.id);
 
     try {
+      const periodKey = getActivePeriodKey();
       const payload = {
         user_id: selectedEmp.id,
         shop_id: selectedBranch.id,
         month: selectedMonth,
-        period: getActivePeriodKey(),
+        period: periodKey,
         gross_amount: selectedEmp.grossSalary,
         bonus: 0,
         deduction: 0,
@@ -319,11 +377,14 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
         status: 'paid'
       };
 
-      const { data, error } = await supabase.from('payrolls').insert([payload]).select();
+      const { data, error } = await supabase
+        .from('payrolls')
+        .insert([payload])
+        .select('id, created_at');
       if (error) throw error;
 
-      setPaidRecords((prev) => ({
-        ...prev,
+      const updatedPaid = {
+        ...paidRecords,
         [selectedEmp.id]: {
           id: data[0].id,
           paidAt: data[0].created_at,
@@ -333,7 +394,14 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
           finalNet: selectedEmp.netSalary,
           transferSlip
         }
-      }));
+      };
+
+      setPaidRecords(updatedPaid);
+
+      const cacheKey = `${selectedBranch.id}_${selectedMonth}_${periodKey}`;
+      if (payrollCache[cacheKey]) {
+        payrollCache[cacheKey].paidRecords = updatedPaid;
+      }
 
       setShowPayslipModal(false);
       setSuccessToast(true);
@@ -531,9 +599,8 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
             </div>
           </div>
 
-          {/* แถบตัวกรองประเภทพนักงาน + สถานะการโอน (เรียง 1 แถวบนมือถือ / คู่กันบนจอคอม) */}
+          {/* แถบตัวกรองประเภทพนักงาน + สถานะการโอน */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            {/* ตัวกรองประเภทพนักงาน */}
             <div className="grid grid-cols-2 gap-1.5 bg-white p-1.5 rounded-2xl border border-gray-100 shadow-sm">
               <button
                 onClick={() => setFilterType('full_time')}
@@ -553,7 +620,6 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
               </button>
             </div>
 
-            {/* ตัวกรองสถานะการโอน */}
             <div className="flex bg-gray-200/60 p-1.5 rounded-2xl text-xs font-semibold space-x-1">
               <button
                 onClick={() => setPaymentStatusFilter('all')}
@@ -584,7 +650,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
             </div>
           </div>
 
-          {/* รายการพนักงาน (1 คอลัมน์บนมือถือ / 2 คอลัมน์บนแท็บเล็ตและคอม) */}
+          {/* รายการพนักงาน */}
           <div className="pt-1">
             {loading ? (
               <div className="text-center py-12 text-xs sm:text-sm text-gray-400">กำลังคำนวณเงินเดือนจากฐานข้อมูล...</div>

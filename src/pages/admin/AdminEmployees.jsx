@@ -8,6 +8,66 @@ import {
   Ban, RotateCcw, ShieldAlert, CheckCircle2, AlertTriangle
 } from 'lucide-react';
 
+// แคชข้อมูลรายชื่อพนักงานชั่วคราวตามรหัสร้าน เพื่อให้สลับแท็บกลับมาแสดงผลทันที
+const employeesCache = {};
+
+// ช่วยยิงคำสั่ง Supabase ซ้ำอัตโนมัติกรณีสัญญาณเน็ตบนมือถือ/iOS สะดุดชั่วขณะ (TypeError: Load failed)
+const runWithRetry = async (fn, retries = 2, delayMs = 600) => {
+  let lastError;
+  for (let i = 0; i <= retries; i++) {
+    try {
+      const result = await fn();
+      if (result?.error) {
+        const msg = String(result.error.message || '');
+        if ((msg.includes('Load failed') || msg.includes('Failed to fetch') || msg.includes('NetworkError')) && i < retries) {
+          await new Promise((r) => setTimeout(r, delayMs * (i + 1)));
+          continue;
+        }
+      }
+      return result;
+    } catch (err) {
+      lastError = err;
+      const msg = String(err?.message || err || '');
+      if ((msg.includes('Load failed') || msg.includes('Failed to fetch') || msg.includes('NetworkError')) && i < retries) {
+        await new Promise((r) => setTimeout(r, delayMs * (i + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError;
+};
+
+// ย่อขนาดรูปภาพก่อนแปลงเป็น Base64 ป้องกัน Payload ใหญ่เกินจน iOS ตัดการเชื่อมต่อ
+const compressImageFile = (file, maxWidth = 480, quality = 0.8) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const img = new window.Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxWidth / img.width);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.onerror = reject;
+      img.src = event.target.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+
+const formatFriendlyError = (err) => {
+  const msg = String(err?.message || err || '');
+  if (msg.includes('Load failed') || msg.includes('Failed to fetch') || msg.includes('NetworkError')) {
+    return 'การเชื่อมต่ออินเทอร์เน็ตขัดข้อง กรุณาตรวจสอบสัญญาณแล้วลองกดใหม่อีกครั้ง';
+  }
+  return `เกิดข้อผิดพลาด: ${msg}`;
+};
+
 export default function AdminEmployees({ selectedBranch, onBack, onTabChange, onOpenSchedules }) {
   const [employees, setEmployees] = useState([]);
   const [filterType, setFilterType] = useState('full_time'); // 'full_time' | 'part_time' | 'pending' | 'inactive'
@@ -16,6 +76,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
   
   const [showModal, setShowModal] = useState(false);
   const [editingEmp, setEditingEmp] = useState(null);
+  const [isSaving, setIsSaving] = useState(false);
 
   // Toast แจ้งเตือน
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
@@ -26,7 +87,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
 
   const showToast = (message, type = 'success') => {
     setToast({ show: true, message, type });
-    setTimeout(() => setToast({ show: false, message: '', type: 'success' }), 3200);
+    setTimeout(() => setToast({ show: false, message: '', type: 'success' }), 3500);
   };
   
   const emptyForm = {
@@ -53,26 +114,39 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
     fetchEmployees();
   }, [selectedBranch]);
 
-  const fetchEmployees = async () => {
+  const fetchEmployees = async (forceRefresh = false) => {
     if (!selectedBranch?.id) {
       setEmployees([]);
       setLoading(false);
       return;
     }
 
-    setLoading(true);
+    const shopId = selectedBranch.id;
+    if (!forceRefresh && employeesCache[shopId]) {
+      setEmployees(employeesCache[shopId]);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+
     try {
-      const { data, error } = await supabase
-        .from('users')
-        .select('*')
-        .eq('role', 'employee')
-        .eq('shop_id', selectedBranch.id)
-        .order('created_at', { ascending: false });
+      // ไม่ดึง qr_code_url ออกมาตอนโหลดหน้ารายการ (ลดขนาดข้อมูลมหาศาล) ค่อยโหลดตอนกดแก้ไข
+      const { data, error } = await runWithRetry(() =>
+        supabase
+          .from('users')
+          .select('id, name, pin_code, position, employment_type, salary_rate, late_penalty_rate, bank_name, bank_account_no, bank_account_name, avatar_url, status, created_at')
+          .eq('role', 'employee')
+          .eq('shop_id', shopId)
+          .order('created_at', { ascending: false })
+      );
 
       if (error) throw error;
-      setEmployees(data || []);
+      const list = data || [];
+      employeesCache[shopId] = list;
+      setEmployees(list);
     } catch (err) {
       console.error('Error fetching employees:', err);
+      showToast(formatFriendlyError(err), 'error');
     } finally {
       setLoading(false);
     }
@@ -92,7 +166,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
     setShowModal(true);
   };
 
-  const handleOpenEditModal = (emp) => {
+  const handleOpenEditModal = async (emp) => {
     setEditingEmp(emp);
     setFormData({
       name: emp.name || '',
@@ -109,14 +183,35 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
       status: emp.status === 'inactive' ? 'inactive' : 'approved'
     });
     setShowModal(true);
+
+    // ดึง qr_code_url เดิมของพนักงานคนนี้เพื่อป้องกันการเขียนทับเป็น null ตอนกดบันทึก
+    if (!emp.qr_code_url && emp.id) {
+      try {
+        const { data } = await supabase
+          .from('users')
+          .select('qr_code_url')
+          .eq('id', emp.id)
+          .single();
+
+        if (data?.qr_code_url) {
+          setFormData((prev) => ({ ...prev, qr_code_url: data.qr_code_url }));
+        }
+      } catch (err) {
+        console.error('Error fetching employee QR code:', err);
+      }
+    }
   };
 
-  const handleFileUpload = (e, fieldName) => {
-    const file = e.target.files[0];
-    if (file) {
+  const handleFileUpload = async (e, fieldName) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressedDataUrl = await compressImageFile(file, 480, 0.8);
+      setFormData((prev) => ({ ...prev, [fieldName]: compressedDataUrl }));
+    } catch {
       const reader = new FileReader();
       reader.onloadend = () => {
-        setFormData(prev => ({ ...prev, [fieldName]: reader.result }));
+        setFormData((prev) => ({ ...prev, [fieldName]: reader.result }));
       };
       reader.readAsDataURL(file);
     }
@@ -124,75 +219,95 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
 
   const handleSave = async (e) => {
     e.preventDefault();
+    if (isSaving) return;
     if (!selectedBranch?.id) {
       showToast('ไม่พบข้อมูลสาขา กรุณารีเฟรชหน้าจอ', 'error');
       return;
     }
 
+    setIsSaving(true);
     setActiveShopId(selectedBranch.id);
 
     try {
       const cleanPhone = formData.pin_code.replace(/\D/g, '');
       if (cleanPhone.length < 9 || cleanPhone.length > 10) {
         showToast('กรุณากรอกเบอร์โทรศัพท์ให้ถูกต้อง (9-10 หลัก)', 'error');
+        setIsSaving(false);
         return;
       }
 
-      let phoneCheckQuery = supabase
-        .from('users')
-        .select('id')
-        .eq('pin_code', cleanPhone);
+      const { data: duplicateUsers, error: pinErr } = await runWithRetry(() => {
+        let query = supabase
+          .from('users')
+          .select('id')
+          .eq('pin_code', cleanPhone);
 
-      if (editingEmp?.id) {
-        phoneCheckQuery = phoneCheckQuery.neq('id', editingEmp.id);
-      }
+        if (editingEmp?.id) {
+          query = query.neq('id', editingEmp.id);
+        }
+        return query;
+      });
 
-      const { data: duplicateUsers, error: pinErr } = await phoneCheckQuery;
       if (pinErr) throw pinErr;
 
       if (duplicateUsers && duplicateUsers.length > 0) {
         showToast(`เบอร์โทรศัพท์ "${cleanPhone}" ถูกใช้งานในระบบแล้ว`, 'error');
+        setIsSaving(false);
         return;
       }
 
       const payload = {
-        ...formData,
+        name: formData.name.trim(),
         pin_code: cleanPhone,
+        position: formData.position.trim() || 'พนักงานเสิร์ฟ',
+        employment_type: formData.employment_type,
         salary_rate: parseFloat(formData.salary_rate) || 0,
         late_penalty_rate: parseFloat(formData.late_penalty_rate) || 0,
+        bank_name: formData.bank_name,
+        bank_account_no: formData.bank_account_no,
+        bank_account_name: formData.bank_account_name,
+        qr_code_url: formData.qr_code_url || null,
+        avatar_url: formData.avatar_url || null,
         id_card_last4: cleanPhone.slice(-4) || '0000',
         shop_id: selectedBranch.id,
         role: 'employee',
         status: editingEmp?.status === 'pending' ? 'approved' : (formData.status || 'approved'),
-        // หากเพิ่มพนักงานใหม่ ให้ใช้ค่าเริ่มต้นของร้าน (ถ้ามี)
-        ...(!editingEmp ? {
-          is_flexible_shift: selectedBranch?.default_flexible_shift !== false,
-          work_start: selectedBranch?.default_work_start || '16:00',
-          work_end: selectedBranch?.default_work_end || '00:00',
-          off_day: selectedBranch?.default_off_day || 'ไม่มีวันหยุด'
-        } : {})
+        ...(!editingEmp
+          ? {
+              is_flexible_shift: selectedBranch?.default_flexible_shift !== false,
+              work_start: selectedBranch?.default_work_start || '16:00',
+              work_end: selectedBranch?.default_work_end || '00:00',
+              off_day: selectedBranch?.default_off_day || 'ไม่มีวันหยุด'
+            }
+          : {})
       };
 
       if (editingEmp) {
-        const { error } = await supabase
-          .from('users')
-          .update(payload)
-          .eq('id', editingEmp.id)
-          .eq('shop_id', selectedBranch.id);
+        const { error } = await runWithRetry(() =>
+          supabase
+            .from('users')
+            .update(payload)
+            .eq('id', editingEmp.id)
+            .eq('shop_id', selectedBranch.id)
+        );
         if (error) throw error;
         showToast(editingEmp.status === 'pending' ? 'อนุมัติพนักงานใหม่เรียบร้อย' : 'บันทึกข้อมูลพนักงานเรียบร้อย');
       } else {
-        const { error } = await supabase
-          .from('users')
-          .insert([payload]);
+        const { error } = await runWithRetry(() =>
+          supabase
+            .from('users')
+            .insert([payload])
+        );
         if (error) throw error;
         showToast('เพิ่มพนักงานใหม่เรียบร้อย');
       }
 
       setShowModal(false);
-      fetchEmployees();
+      fetchEmployees(true);
     } catch (err) {
-      showToast(`เกิดข้อผิดพลาด: ${err.message}`, 'error');
+      showToast(formatFriendlyError(err), 'error');
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -204,43 +319,51 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
 
     try {
       if (confirmAction.type === 'deactivate') {
-        const { error } = await supabase
-          .from('users')
-          .update({ status: 'inactive' })
-          .eq('id', confirmAction.id)
-          .eq('shop_id', selectedBranch.id);
+        const { error } = await runWithRetry(() =>
+          supabase
+            .from('users')
+            .update({ status: 'inactive' })
+            .eq('id', confirmAction.id)
+            .eq('shop_id', selectedBranch.id)
+        );
         if (error) throw error;
         showToast(`ระงับสิทธิ์ "${confirmAction.name}" แล้ว (ประวัติเดิมยังอยู่ครบ)`);
       } else if (confirmAction.type === 'reactivate') {
-        const { error } = await supabase
-          .from('users')
-          .update({ status: 'approved' })
-          .eq('id', confirmAction.id)
-          .eq('shop_id', selectedBranch.id);
+        const { error } = await runWithRetry(() =>
+          supabase
+            .from('users')
+            .update({ status: 'approved' })
+            .eq('id', confirmAction.id)
+            .eq('shop_id', selectedBranch.id)
+        );
         if (error) throw error;
         showToast(`เปิดใช้งาน "${confirmAction.name}" อีกครั้งเรียบร้อย`);
       } else if (confirmAction.type === 'reject') {
-        const { error } = await supabase
-          .from('users')
-          .update({ status: 'rejected' })
-          .eq('id', confirmAction.id)
-          .eq('shop_id', selectedBranch.id);
+        const { error } = await runWithRetry(() =>
+          supabase
+            .from('users')
+            .update({ status: 'rejected' })
+            .eq('id', confirmAction.id)
+            .eq('shop_id', selectedBranch.id)
+        );
         if (error) throw error;
         showToast(`ปฏิเสธคำขอของ "${confirmAction.name}" แล้ว`);
       } else if (confirmAction.type === 'delete') {
-        const { error } = await supabase
-          .from('users')
-          .delete()
-          .eq('id', confirmAction.id)
-          .eq('shop_id', selectedBranch.id);
+        const { error } = await runWithRetry(() =>
+          supabase
+            .from('users')
+            .delete()
+            .eq('id', confirmAction.id)
+            .eq('shop_id', selectedBranch.id)
+        );
         if (error) throw error;
         showToast(`ลบข้อมูล "${confirmAction.name}" ออกจากระบบถาวรแล้ว`);
       }
 
       setConfirmAction(null);
-      fetchEmployees();
+      fetchEmployees(true);
     } catch (err) {
-      showToast(`เกิดข้อผิดพลาด: ${err.message}`, 'error');
+      showToast(formatFriendlyError(err), 'error');
     } finally {
       setIsProcessingAction(false);
     }
@@ -264,11 +387,11 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
       {/* Toast Notification */}
       {toast.show && (
         <div
-          className={`fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl shadow-lg text-xs sm:text-sm font-bold flex items-center space-x-2 animate-in fade-in zoom-in duration-150 ${
+          className={`fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl shadow-lg text-xs sm:text-sm font-bold flex items-center space-x-2 max-w-[92vw] animate-in fade-in zoom-in duration-150 ${
             toast.type === 'success' ? 'bg-emerald-800 text-white' : 'bg-red-600 text-white'
           }`}
         >
-          {toast.type === 'success' ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+          {toast.type === 'success' ? <CheckCircle2 size={16} className="shrink-0" /> : <AlertTriangle size={16} className="shrink-0" />}
           <span>{toast.message}</span>
         </div>
       )}
@@ -846,10 +969,17 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
               <button
                 type="submit"
                 form="emp-form"
-                className="w-full py-3.5 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl shadow-lg transition text-xs sm:text-sm flex items-center justify-center space-x-1.5 active:scale-[0.98] cursor-pointer"
+                disabled={isSaving}
+                className="w-full py-3.5 bg-[#15803d] hover:bg-emerald-800 disabled:bg-gray-400 text-white font-bold rounded-2xl shadow-lg transition text-xs sm:text-sm flex items-center justify-center space-x-1.5 active:scale-[0.98] cursor-pointer"
               >
                 <Save size={18} />
-                <span>{editingEmp?.status === 'pending' ? 'ยืนยันอนุมัติพนักงาน' : 'บันทึกข้อมูลพนักงาน'}</span>
+                <span>
+                  {isSaving
+                    ? 'กำลังบันทึก...'
+                    : editingEmp?.status === 'pending'
+                    ? 'ยืนยันอนุมัติพนักงาน'
+                    : 'บันทึกข้อมูลพนักงาน'}
+                </span>
               </button>
             </div>
 

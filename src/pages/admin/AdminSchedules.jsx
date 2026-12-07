@@ -9,6 +9,9 @@ import ScheduleRequestsTab from './schedules/ScheduleRequestsTab';
 import ScheduleTemplatesTab from './schedules/ScheduleTemplatesTab';
 import ScheduleModals from './schedules/ScheduleModals';
 
+// แคชข้อมูลตารางกะรายเดือนในหน่วยความจำ เพื่อให้สลับเดือนหรือเข้าหน้านี้ซ้ำได้ทันที
+const schedulesCache = {};
+
 export default function AdminSchedules({ selectedBranch, onBack }) {
   const [activeTab, setActiveTab] = useState('summary'); // 'summary' | 'templates' | 'requests'
   const [loading, setLoading] = useState(true);
@@ -40,50 +43,78 @@ export default function AdminSchedules({ selectedBranch, onBack }) {
     }
   }, [selectedBranch, summaryMonth]);
 
-  const loadAllData = async () => {
+  const loadAllData = async (forceRefresh = false) => {
     if (!selectedBranch?.id) return;
-    setLoading(true);
+
+    const shopId = selectedBranch.id;
+    const cacheKey = `${shopId}_${summaryMonth}`;
+
+    if (!forceRefresh && schedulesCache[cacheKey]) {
+      const cached = schedulesCache[cacheKey];
+      setEmployees(cached.employees);
+      setShiftTemplates(cached.shiftTemplates);
+      setMonthSchedules(cached.monthSchedules);
+      setTransferRequests(cached.transferRequests);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+
     try {
-      const { data: empData, error: empErr } = await supabase
-        .from('users')
-        .select('id, name, position, is_flexible_shift, work_start, work_end, off_day, avatar_url')
-        .eq('shop_id', selectedBranch.id)
-        .eq('role', 'employee')
-        .eq('status', 'approved')
-        .order('name', { ascending: true });
-      if (empErr) throw empErr;
-      setEmployees(empData || []);
-
-      const { data: shiftData, error: shiftErr } = await supabase
-        .from('shop_shifts')
-        .select('*')
-        .eq('shop_id', selectedBranch.id)
-        .order('start_time', { ascending: true });
-      if (shiftErr) throw shiftErr;
-      setShiftTemplates(shiftData || []);
-
       const [y, m] = summaryMonth.split('-').map(Number);
       const lastDay = new Date(y, m, 0).getDate();
       const monthStart = `${summaryMonth}-01`;
       const monthEnd = `${summaryMonth}-${String(lastDay).padStart(2, '0')}`;
 
-      const { data: monthData } = await supabase
-        .from('employee_schedules')
-        .select('*')
-        .eq('shop_id', selectedBranch.id)
-        .gte('work_date', monthStart)
-        .lte('work_date', monthEnd);
-      setMonthSchedules(monthData || []);
+      // ยิงทั้ง 4 คำสั่งพร้อมกันในรอบเดียว (ลดเวลารอลง 4 เท่า)
+      const [empRes, shiftRes, monthRes, reqRes] = await Promise.all([
+        supabase
+          .from('users')
+          .select('id, name, position, is_flexible_shift, work_start, work_end, off_day, avatar_url')
+          .eq('shop_id', shopId)
+          .eq('role', 'employee')
+          .eq('status', 'approved')
+          .order('name', { ascending: true }),
+        supabase
+          .from('shop_shifts')
+          .select('*')
+          .eq('shop_id', shopId)
+          .order('start_time', { ascending: true }),
+        supabase
+          .from('employee_schedules')
+          .select('*')
+          .eq('shop_id', shopId)
+          .gte('work_date', monthStart)
+          .lte('work_date', monthEnd),
+        supabase
+          .from('shift_transfers')
+          .select('*')
+          .eq('shop_id', shopId)
+          .gte('source_date', monthStart)
+          .lte('source_date', monthEnd)
+          .order('source_date', { ascending: false })
+          .order('created_at', { ascending: false })
+      ]);
 
-      const { data: reqData } = await supabase
-        .from('shift_transfers')
-        .select('*')
-        .eq('shop_id', selectedBranch.id)
-        .gte('source_date', monthStart)
-        .lte('source_date', monthEnd)
-        .order('source_date', { ascending: false })
-        .order('created_at', { ascending: false });
-      setTransferRequests(reqData || []);
+      if (empRes.error) throw empRes.error;
+      if (shiftRes.error) throw shiftRes.error;
+
+      const nextEmployees = empRes.data || [];
+      const nextTemplates = shiftRes.data || [];
+      const nextSchedules = monthRes.data || [];
+      const nextRequests = reqRes.data || [];
+
+      schedulesCache[cacheKey] = {
+        employees: nextEmployees,
+        shiftTemplates: nextTemplates,
+        monthSchedules: nextSchedules,
+        transferRequests: nextRequests
+      };
+
+      setEmployees(nextEmployees);
+      setShiftTemplates(nextTemplates);
+      setMonthSchedules(nextSchedules);
+      setTransferRequests(nextRequests);
     } catch (err) {
       console.error('Error loading schedules:', err);
     } finally {
@@ -183,7 +214,7 @@ export default function AdminSchedules({ selectedBranch, onBack }) {
             onOpenEmpModeModal={(emp) => setEditingEmpMode(emp)}
             onSelectCell={(cellData) => setEditingCell(cellData)}
             onGoToTemplates={() => setActiveTab('templates')}
-            onReload={loadAllData}
+            onReload={() => loadAllData(true)}
           />
         )}
 
@@ -191,7 +222,7 @@ export default function AdminSchedules({ selectedBranch, onBack }) {
           <ScheduleTemplatesTab
             selectedBranch={selectedBranch}
             shiftTemplates={shiftTemplates}
-            onReload={loadAllData}
+            onReload={() => loadAllData(true)}
           />
         )}
 
@@ -203,7 +234,7 @@ export default function AdminSchedules({ selectedBranch, onBack }) {
             loading={loading}
             employees={employees}
             transferRequests={transferRequests}
-            onReload={loadAllData}
+            onReload={() => loadAllData(true)}
           />
         )}
       </div>
@@ -226,7 +257,7 @@ export default function AdminSchedules({ selectedBranch, onBack }) {
         bulkInitialEmpId={bulkInitialEmpId}
         showAdminSwapModal={showAdminSwapModal}
         setShowAdminSwapModal={setShowAdminSwapModal}
-        onReload={loadAllData}
+        onReload={() => loadAllData(true)}
       />
     </div>
   );

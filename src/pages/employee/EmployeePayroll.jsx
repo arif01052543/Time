@@ -14,6 +14,9 @@ import {
 } from '../admin/payroll/payrollHelpers';
 import PayslipImagePreviewModal from '../admin/payroll/PayslipImagePreviewModal';
 
+// แคชข้อมูลชั่วคราวในหน่วยความจำ เพื่อให้เปิดหน้าหรือสลับแท็บกลับมาแสดงผลได้ทันที
+const empPayrollCache = {};
+
 export default function EmployeePayroll({ currentUser, selectedBranch, onBack, onTabChange }) {
   const [loading, setLoading] = useState(true);
   const [shopInfo, setShopInfo] = useState(selectedBranch || currentUser?.shops || null);
@@ -31,7 +34,6 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
   const periodLabelMap = Object.fromEntries(periodOptions.map((p) => [p.value, p.label]));
 
-  // ใช้รูปแบบ YYYY-MM เหมือนฝั่งแอดมิน รองรับทุกปีอัตโนมัติ
   const [selectedMonth, setSelectedMonth] = useState(() => {
     const now = new Date();
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
@@ -63,29 +65,20 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
     }
   };
 
-  // ดึงข้อมูลชื่อร้านจริงล่าสุดจากฐานข้อมูล
+  // ดึงเฉพาะชื่อร้าน (ถ้ายังไม่มีใน state)
   useEffect(() => {
-    const fetchShopDetails = async () => {
-      const shopId = selectedBranch?.id || currentUser?.shop_id || currentUser?.shops?.id;
-      if (!shopId) return;
+    const shopId = selectedBranch?.id || currentUser?.shop_id || currentUser?.shops?.id;
+    if (!shopId || shopInfo?.shop_name) return;
 
-      setActiveShopId(shopId);
-      try {
-        const { data, error } = await supabase
-          .from('shops')
-          .select('*')
-          .eq('id', shopId)
-          .single();
-
-        if (!error && data) {
-          setShopInfo(data);
-        }
-      } catch (err) {
-        console.error('Error fetching shop details:', err);
-      }
-    };
-
-    fetchShopDetails();
+    setActiveShopId(shopId);
+    supabase
+      .from('shops')
+      .select('id, shop_name')
+      .eq('id', shopId)
+      .single()
+      .then(({ data, error }) => {
+        if (!error && data) setShopInfo(data);
+      });
   }, [currentUser, selectedBranch]);
 
   // ตัวเลขสรุปการทำงานและเงินเดือน
@@ -177,7 +170,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
           filter: `user_id=eq.${currentUser.id}`
         },
         () => {
-          fetchEmployeePayrollData();
+          fetchEmployeePayrollData(true);
         }
       )
       .subscribe();
@@ -195,14 +188,39 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
     return Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
   };
 
-  const fetchEmployeePayrollData = async () => {
-    setLoading(true);
+  const applySummaryState = (summary) => {
+    setDaysWorked(summary.daysWorked);
+    setHoursWorked(summary.hoursWorked);
+    setIncompleteShifts(summary.incompleteShifts);
+    setLeaveDays(summary.leaveDays);
+    setLateMinutes(summary.lateMinutes);
+    setLatePenalty(summary.latePenalty);
+    setAdvanceAmount(summary.advanceAmount);
+    setGrossSalary(summary.grossSalary);
+    setTotalNetSalary(summary.totalNetSalary);
+    setPaidSlips(summary.paidSlips);
+    setTotalPaidAmount(summary.totalPaidAmount);
+    setRemainingUnpaid(summary.remainingUnpaid);
+  };
+
+  const fetchEmployeePayrollData = async (forceRefresh = false) => {
+    const periodKey = getActivePeriodKey();
+    const cacheKey = `${currentUser.id}_${targetShopId || 'all'}_${selectedMonth}_${periodKey}`;
+
+    if (!forceRefresh && empPayrollCache[cacheKey]) {
+      applySummaryState(empPayrollCache[cacheKey]);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+
     try {
       const { start, end } = getDateRange();
-      const startDateStr = toLocalDateStr(start.toISOString());
-      const endDateStr = toLocalDateStr(end.toISOString());
+      const startIso = start.toISOString();
+      const endIso = end.toISOString();
+      const startDateStr = toLocalDateStr(startIso);
+      const endDateStr = toLocalDateStr(endIso);
 
-      // 1. ดึงตารางกะรายวันให้ตรงกับฝั่งแอดมิน
       let schedQuery = supabase
         .from('employee_schedules')
         .select('work_date, start_time, is_off_day')
@@ -210,24 +228,58 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         .gte('work_date', startDateStr)
         .lte('work_date', endDateStr);
       if (targetShopId) schedQuery = schedQuery.eq('shop_id', targetShopId);
-      const { data: schedulesData } = await schedQuery;
+
+      let timeQuery = supabase
+        .from('time_entries')
+        .select('clock_in, clock_out, created_at')
+        .eq('user_id', currentUser.id)
+        .gte('created_at', startIso)
+        .lte('created_at', endIso);
+      if (targetShopId) timeQuery = timeQuery.eq('shop_id', targetShopId);
+
+      let leaveQuery = supabase
+        .from('leaves')
+        .select('start_date, end_date')
+        .eq('user_id', currentUser.id)
+        .eq('status', 'approved')
+        .gte('created_at', startIso)
+        .lte('created_at', endIso);
+      if (targetShopId) leaveQuery = leaveQuery.eq('shop_id', targetShopId);
+
+      let advQuery = supabase
+        .from('advances')
+        .select('amount')
+        .eq('user_id', currentUser.id)
+        .eq('status', 'approved')
+        .gte('created_at', startIso)
+        .lte('created_at', endIso);
+      if (targetShopId) advQuery = advQuery.eq('shop_id', targetShopId);
+
+      // ไม่ดึง transfer_slip_url (รูปขนาดใหญ่) ออกมาตอนโหลดหน้าแรก ค่อยดึงตอนกดดูสลิป
+      let slipQuery = supabase
+        .from('payrolls')
+        .select('id, month, period, gross_amount, late_penalty, advance_deduction, net_amount, created_at')
+        .eq('user_id', currentUser.id)
+        .eq('month', selectedMonth)
+        .eq('period', periodKey)
+        .order('created_at', { ascending: false });
+      if (targetShopId) slipQuery = slipQuery.eq('shop_id', targetShopId);
+
+      // ยิงทั้ง 5 คำสั่งพร้อมกันในรอบเดียว
+      const [schedRes, timeRes, leaveRes, advRes, slipRes] = await Promise.all([
+        schedQuery,
+        timeQuery,
+        leaveQuery,
+        advQuery,
+        slipQuery
+      ]);
 
       const scheduleMap = {};
-      (schedulesData || []).forEach((s) => {
+      (schedRes.data || []).forEach((s) => {
         scheduleMap[s.work_date] = s;
       });
 
-      // 2. ดึงเวลาเข้างานตามช่วงวันที่เลือกและสาขา
-      let timeQuery = supabase
-        .from('time_entries')
-        .select('*')
-        .eq('user_id', currentUser.id)
-        .gte('created_at', start.toISOString())
-        .lte('created_at', end.toISOString());
-      if (targetShopId) timeQuery = timeQuery.eq('shop_id', targetShopId);
-      const { data: timeEntries } = await timeQuery;
-
-      const entries = timeEntries || [];
+      const entries = timeRes.data || [];
       const workedCount = entries.length;
 
       let totalLateMins = 0;
@@ -235,7 +287,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       let missingOutCount = 0;
 
       entries.forEach((entry) => {
-        const clockInStr = entry.clock_in || entry.check_in || entry.in_time || entry.created_at;
+        const clockInStr = entry.clock_in || entry.created_at;
         const workDate = toLocalDateStr(clockInStr);
         const daySched = scheduleMap[workDate];
         const effectiveStart = daySched?.start_time || currentUser.work_start || '16:00';
@@ -249,36 +301,13 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
       const totalHours = Number(rawHours.toFixed(2));
 
-      // 3. ดึงวันลาที่อนุมัติแล้ว
-      let leaveQuery = supabase
-        .from('leaves')
-        .select('*')
-        .eq('user_id', currentUser.id)
-        .eq('status', 'approved')
-        .gte('created_at', start.toISOString())
-        .lte('created_at', end.toISOString());
-      if (targetShopId) leaveQuery = leaveQuery.eq('shop_id', targetShopId);
-      const { data: leaves } = await leaveQuery;
-
       let totalLeaves = 0;
-      (leaves || []).forEach((l) => {
+      (leaveRes.data || []).forEach((l) => {
         totalLeaves += calculateDays(l.start_date, l.end_date);
       });
 
-      // 4. ดึงยอดเบิกเงินที่อนุมัติแล้ว
-      let advQuery = supabase
-        .from('advances')
-        .select('amount')
-        .eq('user_id', currentUser.id)
-        .eq('status', 'approved')
-        .gte('created_at', start.toISOString())
-        .lte('created_at', end.toISOString());
-      if (targetShopId) advQuery = advQuery.eq('shop_id', targetShopId);
-      const { data: advances } = await advQuery;
+      const totalAdv = (advRes.data || []).reduce((sum, item) => sum + Number(item.amount || 0), 0);
 
-      const totalAdv = (advances || []).reduce((sum, item) => sum + Number(item.amount || 0), 0);
-
-      // 5. คำนวณยอดเงินรวมให้ตรงกับฝั่งแอดมินทุกทศนิยม
       const rate = Number(currentUser.salary_rate) || 0;
       const penaltyRate = Number(currentUser.late_penalty_rate) || 0;
 
@@ -288,36 +317,27 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       const penalty = Number((totalLateMins * penaltyRate).toFixed(2));
       const net = Math.max(0, Number((gross - penalty - totalAdv).toFixed(2)));
 
-      setDaysWorked(workedCount);
-      setHoursWorked(totalHours);
-      setIncompleteShifts(missingOutCount);
-      setLeaveDays(totalLeaves);
-      setLateMinutes(totalLateMins);
-      setLatePenalty(penalty);
-      setAdvanceAmount(totalAdv);
-      setGrossSalary(gross);
-      setTotalNetSalary(net);
-
-      // 6. ดึงสลิปการโอนเงินให้ตรงกับคีย์ month และ period ของฝั่งแอดมินเป๊ะๆ
-      const periodKey = getActivePeriodKey();
-      let slipQuery = supabase
-        .from('payrolls')
-        .select('*')
-        .eq('user_id', currentUser.id)
-        .eq('month', selectedMonth)
-        .eq('period', periodKey)
-        .order('created_at', { ascending: false });
-      if (targetShopId) slipQuery = slipQuery.eq('shop_id', targetShopId);
-
-      const { data: slips } = await slipQuery;
-      const slipList = slips || [];
-      setPaidSlips(slipList);
-
+      const slipList = slipRes.data || [];
       const paidSum = slipList.reduce((sum, item) => sum + Number(item.net_amount || 0), 0);
       const remaining = Math.max(0, Number((net - paidSum).toFixed(2)));
 
-      setTotalPaidAmount(paidSum);
-      setRemainingUnpaid(remaining);
+      const summary = {
+        daysWorked: workedCount,
+        hoursWorked: totalHours,
+        incompleteShifts: missingOutCount,
+        leaveDays: totalLeaves,
+        lateMinutes: totalLateMins,
+        latePenalty: penalty,
+        advanceAmount: totalAdv,
+        grossSalary: gross,
+        totalNetSalary: net,
+        paidSlips: slipList,
+        totalPaidAmount: paidSum,
+        remainingUnpaid: remaining
+      };
+
+      empPayrollCache[cacheKey] = summary;
+      applySummaryState(summary);
     } catch (err) {
       console.error('Error fetching employee payroll:', err);
     } finally {
@@ -325,9 +345,31 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
     }
   };
 
-  const handleOpenSlip = (slip) => {
+  // โหลดรูปสลิปโอนเงินเฉพาะตอนกดเปิดดูรายละเอียดใบนั้น
+  const handleOpenSlip = async (slip) => {
     setSelectedSlip(slip);
     setShowSlipModal(true);
+
+    if (slip?.id && !slip.transfer_slip_url) {
+      try {
+        const { data } = await supabase
+          .from('payrolls')
+          .select('transfer_slip_url')
+          .eq('id', slip.id)
+          .single();
+
+        if (data?.transfer_slip_url) {
+          setSelectedSlip((prev) =>
+            prev && prev.id === slip.id ? { ...prev, transfer_slip_url: data.transfer_slip_url } : prev
+          );
+          setPaidSlips((prev) =>
+            prev.map((s) => (s.id === slip.id ? { ...s, transfer_slip_url: data.transfer_slip_url } : s))
+          );
+        }
+      } catch (err) {
+        console.error('Error loading transfer slip image:', err);
+      }
+    }
   };
 
   const formatDateDisplay = (d) =>
@@ -424,7 +466,6 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
             {/* แถบเลือกเดือน และ เลือกรอบงวด */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 bg-[#0e5c2b]/80 backdrop-blur-md p-2 rounded-2xl text-xs sm:text-sm relative">
-              {/* เลือกเดือนแบบ native month picker เหมือนแอดมิน */}
               <div className="relative flex items-center justify-between bg-[#0b4822] hover:bg-[#093d1c] px-3 py-2 rounded-xl text-white font-semibold border border-emerald-500/50 transition cursor-pointer overflow-hidden min-w-0">
                 <input
                   type="month"
@@ -436,7 +477,6 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                 <Calendar size={15} className="text-emerald-200 shrink-0 ml-1 pointer-events-none" />
               </div>
 
-              {/* Dropdown เลือกรอบงวด */}
               <div className="relative min-w-0">
                 <button
                   onClick={() => setShowPeriodDropdown(!showPeriodDropdown)}
@@ -469,7 +509,6 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
               </div>
             </div>
 
-            {/* ช่องเลือกวันที่เริ่มต้น-สิ้นสุด เมื่อเลือก "กำหนดช่วงวันที่เอง" */}
             {selectedPeriod === 'custom' && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 bg-[#0e5c2b]/80 backdrop-blur-md p-2.5 rounded-2xl text-xs">
                 <div className="min-w-0">
