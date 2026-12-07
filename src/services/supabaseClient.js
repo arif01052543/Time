@@ -35,6 +35,10 @@ export const getActiveShopId = () => {
 };
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+  auth: {
+    persistSession: false, // ปิดการเช็ก Auth Session ซ้ำซ้อนเพราะระบบใช้ PIN/เบอร์โทรล็อกอินเอง
+    autoRefreshToken: false,
+  },
   global: {
     fetch: (url, options = {}) => {
       const headers = new Headers(options.headers || {});
@@ -42,7 +46,21 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
       if (shopId) {
         headers.set('x-shop-id', shopId);
       }
-      return fetch(url, { ...options, headers });
+
+      // ป้องกันค้างนานเกิน 12 วินาทีเวลาเน็ตสะดุด
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 12000);
+
+      // เชื่อม signal เดิมถ้ามีส่งเข้ามา
+      if (options.signal) {
+        options.signal.addEventListener('abort', () => controller.abort());
+      }
+
+      return fetch(url, {
+        ...options,
+        headers,
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timeoutId));
     },
   },
 });
