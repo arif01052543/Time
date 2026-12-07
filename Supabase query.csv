@@ -1,0 +1,101 @@
+table_name,column_name,data_type
+advances,id,uuid
+advances,user_id,uuid
+advances,amount,numeric
+advances,reason,text
+advances,status,character varying
+advances,created_at,timestamp with time zone
+advances,shop_id,uuid
+advances,updated_at,timestamp with time zone
+employee_schedules,id,uuid
+employee_schedules,shop_id,uuid
+employee_schedules,employee_id,uuid
+employee_schedules,work_date,date
+employee_schedules,shift_id,uuid
+employee_schedules,shift_name,character varying
+employee_schedules,start_time,character varying
+employee_schedules,end_time,character varying
+employee_schedules,is_off_day,boolean
+employee_schedules,note,text
+employee_schedules,updated_at,timestamp with time zone
+geography_columns,f_table_catalog,name
+geography_columns,f_table_schema,name
+geography_columns,f_table_name,name
+geography_columns,f_geography_column,name
+geography_columns,coord_dimension,integer
+geography_columns,srid,integer
+geography_columns,type,text
+geometry_columns,f_table_catalog,character varying
+geometry_columns,f_table_schema,name
+geometry_columns,f_table_name,name
+geometry_columns,f_geometry_column,name
+geometry_columns,coord_dimension,integer
+geometry_columns,srid,integer
+geometry_columns,type,character varying
+leaves,id,uuid
+leaves,user_id,uuid
+leaves,leave_type,character varying
+leaves,start_date,date
+leaves,end_date,date
+leaves,reason,text
+leaves,status,character varying
+leaves,created_at,timestamp with time zone
+leaves,shop_id,uuid
+leaves,updated_at,timestamp with time zone
+payrolls,id,uuid
+payrolls,user_id,uuid
+payrolls,shop_id,uuid
+payrolls,month,text
+payrolls,period,text
+payrolls,gross_amount,numeric
+payrolls,bonus,numeric
+payrolls,deduction,numeric
+payrolls,late_penalty,numeric
+payrolls,advance_deduction,numeric
+payrolls,net_amount,numeric
+payrolls,transfer_slip_url,text
+payrolls,status,text
+payrolls,created_at,timestamp with time zone
+shift_transfers,id,uuid
+shift_transfers,shop_id,uuid
+shift_transfers,requester_id,uuid
+shift_transfers,target_employee_id,uuid
+shift_transfers,transfer_type,character varying
+shift_transfers,source_date,date
+shift_transfers,target_date,date
+shift_transfers,status,character varying
+shift_transfers,created_by_role,character varying
+shift_transfers,reason,text
+shift_transfers,created_at,timestamp with time zone
+shop_shifts,id,uuid
+shop_shifts,shop_id,uuid
+shop_shifts,shift_name,character varying
+shop_shifts,start_time,character varying
+shop_shifts,end_time,character varying
+shop_shifts,color_code,character varying
+shop_shifts,created_at,timestamp with time zone
+shops,id,uuid
+shops,shop_name,character varying
+shops,latitude,double precision
+shops,longitude,double precision
+shops,radius_meters,integer
+shops,created_at,timestamp with time zone
+shops,default_work_start,character varying
+shops,default_work_end,character varying
+shops,default_off_day,character varying
+shops,subscription_status,text
+shops,expire_date,date
+shops,owner_id,uuid
+shops,default_flexible_shift,boolean
+shops,require_checkin_photo,boolean
+spatial_ref_sys,srid,integer
+spatial_ref_sys,auth_name,character varying
+spatial_ref_sys,auth_srid,integer
+spatial_ref_sys,srtext,character varying
+spatial_ref_sys,proj4text,character varying
+time_entries,id,uuid
+time_entries,user_id,uuid
+time_entries,clock_in,timestamp with time zone
+time_entries,clock_out,timestamp with time zone
+time_entries,lat_in,double precision
+time_entries,lng_in,double precision

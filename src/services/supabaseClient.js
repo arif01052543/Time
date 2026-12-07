@@ -51,9 +51,15 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 12000);
 
-      // เชื่อม signal เดิมถ้ามีส่งเข้ามา
+      // เชื่อม signal เดิมถ้ามีส่งเข้ามา (รองรับการยกเลิกเมื่อเปลี่ยนหน้าเร็วๆ)
       if (options.signal) {
-        options.signal.addEventListener('abort', () => controller.abort());
+        if (options.signal.aborted) {
+          controller.abort();
+        } else {
+          options.signal.addEventListener('abort', () => controller.abort(), {
+            once: true,
+          });
+        }
       }
 
       return fetch(url, {
