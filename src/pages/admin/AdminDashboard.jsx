@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { supabase, setActiveShopId } from '../../services/supabaseClient';
 import AdminAdvances from './AdminAdvances';
 import AdminEmployees from './AdminEmployees';
@@ -10,8 +10,12 @@ import AdminSchedules from './AdminSchedules';
 import { 
   Store, LogOut, CheckCircle2, Clock, 
   Banknote, Calendar, ChevronRight, 
-  Home, Users, Calculator, Settings, Bell, ArrowLeftRight, CalendarClock 
+  Home, Users, Calculator, Settings, Bell, BellOff, ArrowLeftRight, CalendarClock, AlertTriangle 
 } from 'lucide-react';
+
+// แคชตัวเลขสรุปหน้าแรกตามรหัสร้าน เพื่อให้สลับแท็บกลับมาแสดงผลได้ทันที
+const dashboardStatsCache = {};
+const NOTIF_MUTED_KEY = 'admin_notif_muted';
 
 export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBranch, onLogout }) {
   const [activeTab, setActiveTab] = useState('home'); // 'home', 'employees', 'payroll', 'settings'
@@ -19,62 +23,104 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
   const [attendanceInitialFilter, setAttendanceInitialFilter] = useState('all');
   const [branchInfo, setBranchInfo] = useState(selectedBranch);
   const [notifEnabled, setNotifEnabled] = useState(false);
-  const [stats, setStats] = useState({
-    totalEmployees: 0,
-    presentToday: 0,
-    lateToday: 0,
-    pendingAdvances: 0,
-    pendingLeaves: 0,
-    pendingTransfers: 0,
-  });
+  const [isTogglingNotif, setIsTogglingNotif] = useState(false);
+  const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
 
-  // ตรวจสอบสถานะการเปิดแจ้งเตือนบนเครื่องนี้
+  const initialShopId = selectedBranch?.id || currentUser?.shop_id;
+  const [stats, setStats] = useState(() =>
+    initialShopId && dashboardStatsCache[initialShopId]
+      ? dashboardStatsCache[initialShopId]
+      : {
+          totalEmployees: 0,
+          presentToday: 0,
+          lateToday: 0,
+          pendingAdvances: 0,
+          pendingLeaves: 0,
+          pendingTransfers: 0,
+        }
+  );
+
+  const realtimeTimerRef = useRef(null);
+
+  const showToast = (message, type = 'success') => {
+    setToast({ show: true, message, type });
+    setTimeout(() => setToast({ show: false, message: '', type: 'success' }), 3200);
+  };
+
+  // ตรวจสอบสถานะการเปิดแจ้งเตือนบนเครื่องนี้ (เช็กทั้งสิทธิ์เบราว์เซอร์และการกดปิดในแอป)
   useEffect(() => {
+    const isMutedLocally = localStorage.getItem(NOTIF_MUTED_KEY) === 'true';
+    if (isMutedLocally) {
+      setNotifEnabled(false);
+      return;
+    }
+
     window.OneSignalDeferred = window.OneSignalDeferred || [];
     window.OneSignalDeferred.push(function (OneSignal) {
-      if (OneSignal.Notifications?.permission) {
-        setNotifEnabled(true);
-      }
+      const hasPermission = Boolean(OneSignal.Notifications?.permission);
+      const isOptedIn = OneSignal.User?.PushSubscription?.optedIn !== false;
+      setNotifEnabled(hasPermission && isOptedIn);
     });
   }, []);
 
+  // อัปเดตสาขาและผูก Realtime เฉพาะตอนเปลี่ยนสาขา (ไม่สร้าง Channel ใหม่ทุกครั้งที่สลับแท็บ)
   useEffect(() => {
     setBranchInfo(selectedBranch);
     const activeId = selectedBranch?.id || currentUser?.shop_id;
     if (activeId) {
       setActiveShopId(activeId);
+      if (dashboardStatsCache[activeId]) {
+        setStats(dashboardStatsCache[activeId]);
+      }
     }
     fetchDashboardStats(activeId);
 
-    // ติดตามข้อมูล Real-time เมื่อมีคำขอใหม่หรือการลบข้อมูล
+    const scheduleDebouncedFetch = () => {
+      if (realtimeTimerRef.current) clearTimeout(realtimeTimerRef.current);
+      realtimeTimerRef.current = setTimeout(() => {
+        fetchDashboardStats(activeId);
+      }, 400);
+    };
+
+    const filterOpt = activeId ? { filter: `shop_id=eq.${activeId}` } : {};
+
     const channel = supabase
       .channel(`admin_realtime_badges_${activeId || 'all'}`)
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'advances' },
-        () => fetchDashboardStats(activeId)
+        { event: '*', schema: 'public', table: 'advances', ...filterOpt },
+        scheduleDebouncedFetch
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'leaves' },
-        () => fetchDashboardStats(activeId)
+        { event: '*', schema: 'public', table: 'leaves', ...filterOpt },
+        scheduleDebouncedFetch
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'shift_transfers' },
-        () => fetchDashboardStats(activeId)
+        { event: '*', schema: 'public', table: 'shift_transfers', ...filterOpt },
+        scheduleDebouncedFetch
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'time_entries' },
-        () => fetchDashboardStats(activeId)
+        { event: '*', schema: 'public', table: 'time_entries', ...filterOpt },
+        scheduleDebouncedFetch
       )
       .subscribe();
 
     return () => {
+      if (realtimeTimerRef.current) clearTimeout(realtimeTimerRef.current);
       supabase.removeChannel(channel);
     };
-  }, [selectedBranch, activeTab, subView]);
+  }, [selectedBranch?.id, currentUser?.shop_id]);
+
+  // รีเฟรชตัวเลขเมื่อกลับเข้ามาหน้าหลัก
+  useEffect(() => {
+    if (activeTab === 'home' && !subView) {
+      const activeId = branchInfo?.id || selectedBranch?.id || currentUser?.shop_id;
+      fetchDashboardStats(activeId);
+    }
+  }, [activeTab, subView]);
 
   const fetchDashboardStats = async (overrideShopId = null) => {
     try {
@@ -83,18 +129,15 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
         setActiveShopId(shopId);
       }
 
-      // 1. จำนวนพนักงานทั้งหมด (ที่อนุมัติแล้ว)
+      const startOfDay = new Date();
+      startOfDay.setHours(0, 0, 0, 0);
+
       let empQuery = supabase
         .from('users')
         .select('id', { count: 'exact', head: true })
         .eq('role', 'employee')
         .eq('status', 'approved');
       if (shopId) empQuery = empQuery.eq('shop_id', shopId);
-      const { count: empCount } = await empQuery;
-
-      // 2. ข้อมูลการลงเวลาของวันนี้ (นับจำนวนคนไม่ซ้ำ user_id)
-      const startOfDay = new Date();
-      startOfDay.setHours(0, 0, 0, 0);
 
       let timeQuery = supabase
         .from('time_entries')
@@ -102,71 +145,117 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
         .gte('created_at', startOfDay.toISOString());
       if (shopId) timeQuery = timeQuery.eq('shop_id', shopId);
 
-      const { data: timeEntries } = await timeQuery;
-
-      const uniquePresentUsers = new Set((timeEntries || []).map((e) => e.user_id).filter(Boolean));
-      const uniqueLateUsers = new Set(
-        (timeEntries || []).filter((e) => e.status === 'late').map((e) => e.user_id).filter(Boolean)
-      );
-
-      // 3. จำนวนคำขอเบิกเงินล่วงหน้าที่รอตรวจสอบ (status = 'pending')
       let advQuery = supabase
         .from('advances')
         .select('id', { count: 'exact', head: true })
         .eq('status', 'pending');
       if (shopId) advQuery = advQuery.eq('shop_id', shopId);
-      const { count: advCount } = await advQuery;
 
-      // 4. จำนวนคำขอลางานที่รอตรวจสอบ (status = 'pending')
       let leaveQuery = supabase
         .from('leaves')
         .select('id', { count: 'exact', head: true })
         .eq('status', 'pending');
       if (shopId) leaveQuery = leaveQuery.eq('shop_id', shopId);
-      const { count: leaveCount } = await leaveQuery;
 
-      // 5. จำนวนคำขอโอนกะ / สลับกะที่รอตรวจสอบ (status = 'pending')
       let transferQuery = supabase
         .from('shift_transfers')
         .select('id', { count: 'exact', head: true })
         .eq('status', 'pending');
       if (shopId) transferQuery = transferQuery.eq('shop_id', shopId);
-      const { count: transferCount } = await transferQuery;
 
-      setStats({
-        totalEmployees: empCount || 0,
+      // ยิงทั้ง 5 คำสั่งพร้อมกันในรอบเดียว
+      const [empRes, timeRes, advRes, leaveRes, transferRes] = await Promise.all([
+        empQuery,
+        timeQuery,
+        advQuery,
+        leaveQuery,
+        transferQuery,
+      ]);
+
+      const timeEntries = timeRes.data || [];
+      const uniquePresentUsers = new Set(timeEntries.map((e) => e.user_id).filter(Boolean));
+      const uniqueLateUsers = new Set(
+        timeEntries.filter((e) => e.status === 'late').map((e) => e.user_id).filter(Boolean)
+      );
+
+      const nextStats = {
+        totalEmployees: empRes.count || 0,
         presentToday: uniquePresentUsers.size,
         lateToday: uniqueLateUsers.size,
-        pendingAdvances: advCount || 0,
-        pendingLeaves: leaveCount || 0,
-        pendingTransfers: transferCount || 0,
-      });
+        pendingAdvances: advRes.count || 0,
+        pendingLeaves: leaveRes.count || 0,
+        pendingTransfers: transferRes.count || 0,
+      };
+
+      if (shopId) {
+        dashboardStatsCache[shopId] = nextStats;
+      }
+      setStats(nextStats);
     } catch (err) {
       console.error('Error fetching stats:', err);
     }
   };
 
-  // ฟังก์ชันกดขออนุญาตแจ้งเตือนและผูกเครื่องแอดมินกับ OneSignal
-  const handleEnableNotifications = () => {
+  // สลับเปิด / ปิดการแจ้งเตือนบนเครื่องนี้
+  const handleToggleNotifications = () => {
+    if (isTogglingNotif) return;
+    setIsTogglingNotif(true);
+
+    // กรณีกำลังเปิดอยู่ -> กดเพื่อปิดแจ้งเตือน
+    if (notifEnabled) {
+      localStorage.setItem(NOTIF_MUTED_KEY, 'true');
+      setNotifEnabled(false);
+      showToast('ปิดการแจ้งเตือนบนเครื่องนี้แล้ว', 'success');
+
+      window.OneSignalDeferred = window.OneSignalDeferred || [];
+      window.OneSignalDeferred.push(async function (OneSignal) {
+        try {
+          if (typeof OneSignal.User?.removeTags === 'function') {
+            await OneSignal.User.removeTags(['role', 'shop_id']);
+          }
+          if (typeof OneSignal.User?.PushSubscription?.optOut === 'function') {
+            await OneSignal.User.PushSubscription.optOut();
+          }
+        } catch (err) {
+          console.error('OneSignal optOut Error:', err);
+        } finally {
+          setIsTogglingNotif(false);
+        }
+      });
+
+      // กันค้างกรณีสคริปต์ OneSignal ยังโหลดไม่เสร็จ
+      setTimeout(() => setIsTogglingNotif(false), 800);
+      return;
+    }
+
+    // กรณีกำลังปิดอยู่ -> กดเพื่อเปิดแจ้งเตือน
     window.OneSignalDeferred = window.OneSignalDeferred || [];
     window.OneSignalDeferred.push(async function (OneSignal) {
       try {
         await OneSignal.Notifications.requestPermission();
         if (OneSignal.Notifications.permission) {
+          if (typeof OneSignal.User?.PushSubscription?.optIn === 'function') {
+            await OneSignal.User.PushSubscription.optIn();
+          }
           await OneSignal.User.addTags({
             role: 'admin',
             shop_id: String(branchInfo?.id || selectedBranch?.id || 'all'),
           });
+          localStorage.removeItem(NOTIF_MUTED_KEY);
           setNotifEnabled(true);
-          alert('เปิดรับการแจ้งเตือนบนเครื่องนี้เรียบร้อยแล้ว!');
+          showToast('เปิดรับการแจ้งเตือนบนเครื่องนี้เรียบร้อยแล้ว', 'success');
         } else {
-          alert('กรุณากด "อนุญาต (Allow)" ในการตั้งค่าเพื่อรับการแจ้งเตือน');
+          showToast('กรุณากด "อนุญาต (Allow)" ในการตั้งค่าเพื่อรับการแจ้งเตือน', 'error');
         }
       } catch (err) {
         console.error('OneSignal Error:', err);
-        alert('ไม่สามารถเปิดแจ้งเตือนได้: ' + (err?.message || 'กรุณาเปิดผ่านไอคอนแอปบนหน้าจอโฮม'));
+        showToast('ไม่สามารถเปิดแจ้งเตือนได้ กรุณาเปิดผ่านไอคอนแอปบนหน้าจอโฮม', 'error');
+      } finally {
+        setIsTogglingNotif(false);
       }
     });
+
+    setTimeout(() => setIsTogglingNotif(false), 1500);
   };
 
   const shopName = branchInfo?.shop_name || selectedBranch?.shop_name || 'ร้านตัวอย่าง สาขา1';
@@ -182,12 +271,10 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
   const handleNavigateTab = (tab) => {
     setSubView(null);
     setActiveTab(tab);
-    fetchDashboardStats();
   };
 
   const handleBackSubView = () => {
     setSubView(null);
-    fetchDashboardStats();
   };
 
   // ==================== ROUTING / SUBVIEWS ====================
@@ -269,6 +356,17 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
 
   return (
     <div className="min-h-screen w-full bg-gray-50 flex flex-col relative overflow-x-hidden">
+      {/* Toast Notification */}
+      {toast.show && (
+        <div
+          className={`fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl shadow-lg text-xs sm:text-sm font-bold flex items-center space-x-2 max-w-[92vw] animate-in fade-in zoom-in duration-150 ${
+            toast.type === 'success' ? 'bg-emerald-900 text-white border border-emerald-500/40' : 'bg-red-600 text-white'
+          }`}
+        >
+          {toast.type === 'success' ? <CheckCircle2 size={16} className="shrink-0" /> : <AlertTriangle size={16} className="shrink-0" />}
+          <span>{toast.message}</span>
+        </div>
+      )}
       
       {/* Scrollable Main Content Area */}
       <div className="flex-1 pb-24 w-full">
@@ -304,23 +402,29 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
                 </div>
               </div>
 
-              {/* ฝั่งขวา: ปุ่มแจ้งเตือน + ปุ่มออกจากระบบ */}
+              {/* ฝั่งขวา: ปุ่มเปิด/ปิดแจ้งเตือน + ปุ่มออกจากระบบ */}
               <div className="flex items-center space-x-2 shrink-0">
                 <button
-                  onClick={handleEnableNotifications}
-                  title={notifEnabled ? 'แจ้งเตือนเปิดอยู่' : 'เปิดแจ้งเตือน'}
-                  className={`relative w-10 h-10 sm:w-auto sm:h-11 sm:px-4 rounded-2xl flex items-center justify-center sm:space-x-2 text-xs font-bold transition backdrop-blur-sm cursor-pointer ${
+                  type="button"
+                  disabled={isTogglingNotif}
+                  onClick={handleToggleNotifications}
+                  title={notifEnabled ? 'คลิกเพื่อปิดการแจ้งเตือน' : 'คลิกเพื่อเปิดการแจ้งเตือน'}
+                  className={`relative w-10 h-10 sm:w-auto sm:h-11 sm:px-4 rounded-2xl flex items-center justify-center sm:space-x-2 text-xs font-bold transition backdrop-blur-sm cursor-pointer active:scale-95 ${
                     notifEnabled
-                      ? 'bg-emerald-400/25 text-white border border-emerald-200/40'
-                      : 'bg-white/15 hover:bg-white/25 text-white'
+                      ? 'bg-emerald-400/25 hover:bg-emerald-400/35 text-white border border-emerald-200/40'
+                      : 'bg-white/15 hover:bg-white/25 text-white/90'
                   }`}
                 >
-                  <Bell size={18} className={notifEnabled ? 'text-yellow-300 fill-yellow-300' : 'text-white'} />
+                  {notifEnabled ? (
+                    <Bell size={18} className="text-yellow-300 fill-yellow-300" />
+                  ) : (
+                    <BellOff size={18} className="text-white/80" />
+                  )}
                   {notifEnabled && (
                     <span className="sm:hidden absolute top-2 right-2 w-2 h-2 bg-yellow-300 rounded-full ring-2 ring-[#15803d]" />
                   )}
                   <span className="hidden sm:inline">
-                    {notifEnabled ? 'แจ้งเตือนเปิดอยู่' : 'เปิดแจ้งเตือน'}
+                    {notifEnabled ? 'แจ้งเตือนเปิดอยู่ (ปิด)' : 'ปิดแจ้งเตือนอยู่ (เปิด)'}
                   </span>
                 </button>
 
