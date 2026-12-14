@@ -23,6 +23,7 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
   const [attendanceInitialFilter, setAttendanceInitialFilter] = useState('all');
   const [branchInfo, setBranchInfo] = useState(selectedBranch);
   const [notifEnabled, setNotifEnabled] = useState(false);
+  const [showNotifModal, setShowNotifModal] = useState(false);
   const [isTogglingNotif, setIsTogglingNotif] = useState(false);
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
 
@@ -196,16 +197,17 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
     }
   };
 
-  // สลับเปิด / ปิดการแจ้งเตือนบนเครื่องนี้
-  const handleToggleNotifications = () => {
+  // ยืนยันการเปิด / ปิดการแจ้งเตือนจากหน้าต่าง Modal
+  const handleConfirmToggleNotifications = () => {
     if (isTogglingNotif) return;
     setIsTogglingNotif(true);
 
-    // กรณีกำลังเปิดอยู่ -> กดเพื่อปิดแจ้งเตือน
+    // กรณีกำลังเปิดอยู่ -> ยืนยันปิดการแจ้งเตือน
     if (notifEnabled) {
       localStorage.setItem(NOTIF_MUTED_KEY, 'true');
       setNotifEnabled(false);
-      showToast('ปิดการแจ้งเตือนบนเครื่องนี้แล้ว', 'success');
+      setShowNotifModal(false);
+      showToast('ปิดการแจ้งเตือนบนเครื่องนี้เรียบร้อยแล้ว', 'success');
 
       window.OneSignalDeferred = window.OneSignalDeferred || [];
       window.OneSignalDeferred.push(async function (OneSignal) {
@@ -223,12 +225,11 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
         }
       });
 
-      // กันค้างกรณีสคริปต์ OneSignal ยังโหลดไม่เสร็จ
       setTimeout(() => setIsTogglingNotif(false), 800);
       return;
     }
 
-    // กรณีกำลังปิดอยู่ -> กดเพื่อเปิดแจ้งเตือน
+    // กรณีกำลังปิดอยู่ -> ยืนยันเปิดการแจ้งเตือน
     window.OneSignalDeferred = window.OneSignalDeferred || [];
     window.OneSignalDeferred.push(async function (OneSignal) {
       try {
@@ -243,19 +244,25 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
           });
           localStorage.removeItem(NOTIF_MUTED_KEY);
           setNotifEnabled(true);
+          setShowNotifModal(false);
           showToast('เปิดรับการแจ้งเตือนบนเครื่องนี้เรียบร้อยแล้ว', 'success');
         } else {
+          setShowNotifModal(false);
           showToast('กรุณากด "อนุญาต (Allow)" ในการตั้งค่าเพื่อรับการแจ้งเตือน', 'error');
         }
       } catch (err) {
         console.error('OneSignal Error:', err);
+        setShowNotifModal(false);
         showToast('ไม่สามารถเปิดแจ้งเตือนได้ กรุณาเปิดผ่านไอคอนแอปบนหน้าจอโฮม', 'error');
       } finally {
         setIsTogglingNotif(false);
       }
     });
 
-    setTimeout(() => setIsTogglingNotif(false), 1500);
+    setTimeout(() => {
+      setIsTogglingNotif(false);
+      setShowNotifModal(false);
+    }, 1500);
   };
 
   const shopName = branchInfo?.shop_name || selectedBranch?.shop_name || 'ร้านตัวอย่าง สาขา1';
@@ -367,6 +374,72 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
           <span>{toast.message}</span>
         </div>
       )}
+
+      {/* MODAL ยืนยันเปิด / ปิดการแจ้งเตือน */}
+      {showNotifModal && (
+        <div
+          onClick={() => !isTogglingNotif && setShowNotifModal(false)}
+          className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-in fade-in duration-150"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white w-full max-w-sm rounded-3xl p-6 shadow-2xl space-y-4 text-center"
+          >
+            <div
+              className={`w-12 h-12 rounded-2xl flex items-center justify-center mx-auto ${
+                notifEnabled
+                  ? 'bg-amber-100 text-amber-700'
+                  : 'bg-emerald-100 text-[#15803d]'
+              }`}
+            >
+              {notifEnabled ? <BellOff size={24} /> : <Bell size={24} />}
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-gray-100 text-gray-600">
+                สถานะปัจจุบัน: {notifEnabled ? 'เปิดแจ้งเตือนอยู่' : 'ปิดแจ้งเตือนอยู่'}
+              </div>
+              <h3 className="font-extrabold text-gray-800 text-base">
+                {notifEnabled
+                  ? 'ต้องการปิดการแจ้งเตือนหรือไม่?'
+                  : 'ต้องการเปิดการแจ้งเตือนหรือไม่?'}
+              </h3>
+              <p className="text-xs text-gray-500 leading-relaxed">
+                {notifEnabled
+                  ? 'หากปิด เครื่องนี้จะไม่ได้รับการแจ้งเตือนเมื่อพนักงานส่งคำขอเบิกเงิน ลางาน หรือสลับกะ'
+                  : 'รับการแจ้งเตือนทันทีบนเครื่องนี้เมื่อพนักงานส่งคำขอเบิกเงินล่วงหน้า ลางาน หรือสลับกะ'}
+              </p>
+            </div>
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isTogglingNotif}
+                onClick={() => setShowNotifModal(false)}
+                className="flex-1 py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-2xl text-xs cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                disabled={isTogglingNotif}
+                onClick={handleConfirmToggleNotifications}
+                className={`flex-1 py-2.5 text-white font-bold rounded-2xl text-xs shadow-sm cursor-pointer disabled:bg-gray-400 ${
+                  notifEnabled
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-[#15803d] hover:bg-emerald-800'
+                }`}
+              >
+                {isTogglingNotif
+                  ? 'กำลังดำเนินการ...'
+                  : notifEnabled
+                  ? 'ปิดการแจ้งเตือน'
+                  : 'เปิดการแจ้งเตือน'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       
       {/* Scrollable Main Content Area */}
       <div className="flex-1 pb-24 w-full">
@@ -406,13 +479,12 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
               <div className="flex items-center space-x-2 shrink-0">
                 <button
                   type="button"
-                  disabled={isTogglingNotif}
-                  onClick={handleToggleNotifications}
-                  title={notifEnabled ? 'คลิกเพื่อปิดการแจ้งเตือน' : 'คลิกเพื่อเปิดการแจ้งเตือน'}
+                  onClick={() => setShowNotifModal(true)}
+                  title={notifEnabled ? 'แจ้งเตือนเปิดอยู่ (แตะเพื่อตั้งค่า)' : 'ปิดแจ้งเตือนอยู่ (แตะเพื่อตั้งค่า)'}
                   className={`relative w-10 h-10 sm:w-auto sm:h-11 sm:px-4 rounded-2xl flex items-center justify-center sm:space-x-2 text-xs font-bold transition backdrop-blur-sm cursor-pointer active:scale-95 ${
                     notifEnabled
                       ? 'bg-emerald-400/25 hover:bg-emerald-400/35 text-white border border-emerald-200/40'
-                      : 'bg-white/15 hover:bg-white/25 text-white/90'
+                      : 'bg-white/15 hover:bg-white/25 text-white/80'
                   }`}
                 >
                   {notifEnabled ? (
@@ -424,7 +496,7 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
                     <span className="sm:hidden absolute top-2 right-2 w-2 h-2 bg-yellow-300 rounded-full ring-2 ring-[#15803d]" />
                   )}
                   <span className="hidden sm:inline">
-                    {notifEnabled ? 'แจ้งเตือนเปิดอยู่ (ปิด)' : 'ปิดแจ้งเตือนอยู่ (เปิด)'}
+                    {notifEnabled ? 'แจ้งเตือนเปิดอยู่' : 'ปิดแจ้งเตือนอยู่'}
                   </span>
                 </button>
 
