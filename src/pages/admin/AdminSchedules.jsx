@@ -11,6 +11,8 @@ import ScheduleModals from './schedules/ScheduleModals';
 
 // แคชข้อมูลตารางกะรายเดือนในหน่วยความจำ เพื่อให้สลับเดือนหรือเข้าหน้านี้ซ้ำได้ทันที
 const schedulesCache = {};
+// แคชรูปโปรไฟล์พนักงานแยกตามรหัสร้าน (เปลี่ยนเดือนไม่ต้องโหลดรูปซ้ำ)
+const avatarCacheByShop = {};
 
 export default function AdminSchedules({ selectedBranch, onBack }) {
   const [activeTab, setActiveTab] = useState('summary'); // 'summary' | 'templates' | 'requests'
@@ -66,11 +68,11 @@ export default function AdminSchedules({ selectedBranch, onBack }) {
       const monthStart = `${summaryMonth}-01`;
       const monthEnd = `${summaryMonth}-${String(lastDay).padStart(2, '0')}`;
 
-      // ยิงทั้ง 4 คำสั่งพร้อมกันในรอบเดียว (ลดเวลารอลง 4 เท่า)
+      // จังหวะที่ 1: ยิงทั้ง 4 คำสั่งพร้อมกันแบบไม่ดึง avatar_url เพื่อให้ตารางกะแสดงผลทันที
       const [empRes, shiftRes, monthRes, reqRes] = await Promise.all([
         supabase
           .from('users')
-          .select('id, name, position, is_flexible_shift, work_start, work_end, off_day, avatar_url')
+          .select('id, name, position, is_flexible_shift, work_start, work_end, off_day')
           .eq('shop_id', shopId)
           .eq('role', 'employee')
           .eq('status', 'approved')
@@ -99,7 +101,11 @@ export default function AdminSchedules({ selectedBranch, onBack }) {
       if (empRes.error) throw empRes.error;
       if (shiftRes.error) throw shiftRes.error;
 
-      const nextEmployees = empRes.data || [];
+      const cachedAvatars = avatarCacheByShop[shopId] || {};
+      const nextEmployees = (empRes.data || []).map((emp) => ({
+        ...emp,
+        avatar_url: cachedAvatars[emp.id] || ''
+      }));
       const nextTemplates = shiftRes.data || [];
       const nextSchedules = monthRes.data || [];
       const nextRequests = reqRes.data || [];
@@ -115,9 +121,39 @@ export default function AdminSchedules({ selectedBranch, onBack }) {
       setShiftTemplates(nextTemplates);
       setMonthSchedules(nextSchedules);
       setTransferRequests(nextRequests);
+      setLoading(false); // ปิดหน้าโหลดทันทีไม่ต้องรอรูป!
+
+      // จังหวะที่ 2: แอบดึง avatar_url เบื้องหลัง (ทำเฉพาะเมื่อยังไม่มีใน Cache ของร้านนี้)
+      if (!avatarCacheByShop[shopId]) {
+        supabase
+          .from('users')
+          .select('id, avatar_url')
+          .eq('shop_id', shopId)
+          .eq('role', 'employee')
+          .eq('status', 'approved')
+          .not('avatar_url', 'is', null)
+          .then(({ data: avatarRows }) => {
+            const avatarMap = {};
+            (avatarRows || []).forEach((r) => {
+              avatarMap[r.id] = r.avatar_url;
+            });
+            avatarCacheByShop[shopId] = avatarMap;
+
+            if (Object.keys(avatarMap).length === 0) return;
+            setEmployees((prev) => {
+              const merged = prev.map((emp) =>
+                avatarMap[emp.id] ? { ...emp, avatar_url: avatarMap[emp.id] } : emp
+              );
+              if (schedulesCache[cacheKey]) {
+                schedulesCache[cacheKey].employees = merged;
+              }
+              return merged;
+            });
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       console.error('Error loading schedules:', err);
-    } finally {
       setLoading(false);
     }
   };

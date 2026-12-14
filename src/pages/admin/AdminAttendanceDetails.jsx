@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { supabase } from '../../services/supabaseClient';
+import { supabase, setActiveShopId } from '../../services/supabaseClient';
 import {
   ArrowLeft, CheckCircle2, Clock,
   UserX, Search, Camera, X, Calendar, Users,
@@ -13,6 +13,11 @@ import {
 } from './payroll/payrollHelpers';
 
 const PAGE_SIZE = 15;
+
+// แคชข้อมูลชั่วคราวเพื่อให้สลับแท็บหรือเปลี่ยนวันที่กลับมาแสดงผลได้ทันที
+const dailyAttendanceCache = {};
+const monthlyHistoryCache = {};
+const avatarCacheByShop = {};
 
 export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabChange }) {
   const getLocalTodayStr = () => {
@@ -62,10 +67,13 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
 
   const showToast = (message, type = 'success') => {
     setToast({ show: true, message, type });
-    setTimeout(() => setToast({ show: false, message: '', type: 'success' }), 3200);
+    setTimeout(() => setToast({ show: false, message, type: 'success' }), 3200);
   };
 
   useEffect(() => {
+    if (selectedBranch?.id) {
+      setActiveShopId(selectedBranch.id);
+    }
     setFilterStatus('all');
     setVisibleCount(PAGE_SIZE);
     if (viewMode === 'daily') {
@@ -80,56 +88,98 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
     setVisibleCount(PAGE_SIZE);
   }, [selectedEmpFilter, filterStatus, searchQuery]);
 
-  // 1. ดึงข้อมูลแบบรายวัน (เลือกวันที่ย้อนหลังได้ ค่าเริ่มต้นคือวันนี้)
-  const fetchDailyAttendance = async () => {
-    setLoading(true);
+  // ดึงข้อมูล time_entries แบบไม่ดึงรูป Base64 ขนาดใหญ่ (พร้อม fallback กรณีไม่มีคอลัมน์เสริม)
+  const fetchTimeEntriesLight = async (shopId, startIso, endIso, orderDesc = false) => {
+    const buildQuery = (cols) => {
+      let q = supabase
+        .from('time_entries')
+        .select(cols)
+        .gte('created_at', startIso)
+        .lte('created_at', endIso);
+      if (shopId) q = q.eq('shop_id', shopId);
+      if (orderDesc) q = q.order('created_at', { ascending: false });
+      return q;
+    };
+
+    let res = await buildQuery('id, user_id, created_at, clock_in, clock_out, status, edited_by_admin, admin_note');
+    if (res.error && (res.error.message?.includes('edited_by_admin') || res.error.message?.includes('admin_note'))) {
+      res = await buildQuery('id, user_id, created_at, clock_in, clock_out, status');
+    }
+    return res;
+  };
+
+  // 1. ดึงข้อมูลแบบรายวัน (ยิง 4 ตารางพร้อมกันด้วย Promise.all และโหลดรูปเบื้องหลัง)
+  const fetchDailyAttendance = async (forceRefresh = false) => {
+    const shopId = selectedBranch?.id || 'default';
+    const targetDateStr = selectedDate || getLocalTodayStr();
+    const cacheKey = `${shopId}_${targetDateStr}`;
+
+    if (!forceRefresh && dailyAttendanceCache[cacheKey]) {
+      setEmployees(dailyAttendanceCache[cacheKey]);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+
     try {
-      const shopId = selectedBranch?.id;
-      const targetDateStr = selectedDate || getLocalTodayStr();
       const [ty, tm, td] = targetDateStr.split('-').map(Number);
-
-      let empQuery = supabase.from('users').select('*, shops(*)').eq('role', 'employee').eq('status', 'approved');
-      if (shopId) empQuery = empQuery.eq('shop_id', shopId);
-      const { data: empList, error: empErr } = await empQuery;
-      if (empErr) throw empErr;
-
       const startOfDay = new Date(ty, tm - 1, td, 0, 0, 0, 0);
       const endOfDay = new Date(ty, tm - 1, td, 23, 59, 59, 999);
+      const startIso = startOfDay.toISOString();
+      const endIso = endOfDay.toISOString();
 
       const thaiDays = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์'];
       const targetThaiDay = thaiDays[startOfDay.getDay()];
 
-      let timeQuery = supabase
-        .from('time_entries')
-        .select('*')
-        .gte('created_at', startOfDay.toISOString())
-        .lte('created_at', endOfDay.toISOString());
-      if (shopId) timeQuery = timeQuery.eq('shop_id', shopId);
-
-      const { data: timeEntries, error: timeErr } = await timeQuery;
-      if (timeErr) throw timeErr;
+      let empQuery = supabase
+        .from('users')
+        .select('id, name, position, work_start, work_end, off_day, is_flexible_shift, status, shops(default_work_start, default_work_end, default_off_day)')
+        .eq('role', 'employee')
+        .eq('status', 'approved');
+      if (selectedBranch?.id) empQuery = empQuery.eq('shop_id', selectedBranch.id);
 
       let schedQuery = supabase
         .from('employee_schedules')
-        .select('*')
+        .select('employee_id, start_time, end_time, shift_name, is_off_day')
         .eq('work_date', targetDateStr);
-      if (shopId) schedQuery = schedQuery.eq('shop_id', shopId);
-      const { data: daySchedules } = await schedQuery;
+      if (selectedBranch?.id) schedQuery = schedQuery.eq('shop_id', selectedBranch.id);
 
       let leaveQuery = supabase
         .from('leaves')
-        .select('*')
+        .select('user_id, leave_type, reason')
         .eq('status', 'approved')
-        .lte('start_date', endOfDay.toISOString())
-        .gte('end_date', startOfDay.toISOString());
-      if (shopId) leaveQuery = leaveQuery.eq('shop_id', shopId);
+        .lte('start_date', endIso)
+        .gte('end_date', startIso);
+      if (selectedBranch?.id) leaveQuery = leaveQuery.eq('shop_id', selectedBranch.id);
 
-      const { data: leaveEntries } = await leaveQuery;
+      // จังหวะที่ 1: ดึงข้อมูลตัวหนังสือทั้งหมดพร้อมกันในรอบเดียว
+      const [empRes, timeRes, schedRes, leaveRes] = await Promise.all([
+        empQuery,
+        fetchTimeEntriesLight(selectedBranch?.id, startIso, endIso, false),
+        schedQuery,
+        leaveQuery
+      ]);
 
-      const combined = (empList || []).map((emp) => {
-        const entry = (timeEntries || []).find((e) => e.user_id === emp.id);
-        const approvedLeave = (leaveEntries || []).find((l) => l.user_id === emp.id);
-        const customSched = (daySchedules || []).find((s) => s.employee_id === emp.id);
+      if (empRes.error) throw empRes.error;
+      if (timeRes.error) throw timeRes.error;
+
+      const empList = empRes.data || [];
+      const timeEntries = timeRes.data || [];
+      const daySchedules = schedRes.data || [];
+      const leaveEntries = leaveRes.data || [];
+
+      const cachedAvatars = avatarCacheByShop[shopId] || {};
+      const prevPhotoMap = new Map(
+        (dailyAttendanceCache[cacheKey] || []).map((e) => [
+          e.id,
+          { checkInPhoto: e.checkInPhoto, checkOutPhoto: e.checkOutPhoto }
+        ])
+      );
+
+      const combined = empList.map((emp) => {
+        const entry = timeEntries.find((e) => e.user_id === emp.id);
+        const approvedLeave = leaveEntries.find((l) => l.user_id === emp.id);
+        const customSched = daySchedules.find((s) => s.employee_id === emp.id);
 
         let effectiveStart = emp.work_start || emp.shops?.default_work_start || '16:00';
         let effectiveEnd = emp.work_end || emp.shops?.default_work_end || '00:00';
@@ -156,16 +206,12 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
         let attendanceStatus = 'absent';
         let checkInTime = null;
         let checkOutTime = null;
-        let checkInPhoto = null;
-        let checkOutPhoto = null;
         let lateMinutes = 0;
         let leaveReason = null;
 
         if (entry) {
-          checkInTime = entry.created_at || entry.clock_in || entry.check_in;
-          checkOutTime = entry.check_out || entry.clock_out || null;
-          checkInPhoto = entry.check_in_photo || null;
-          checkOutPhoto = entry.check_out_photo || null;
+          checkInTime = entry.created_at || entry.clock_in;
+          checkOutTime = entry.clock_out || null;
 
           if (checkInTime && effectiveStart && effectiveStart.includes(':')) {
             const diffMin = calculateLateMinutes(checkInTime, effectiveStart);
@@ -186,8 +232,11 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
           leaveReason = shiftName;
         }
 
+        const prevPhotos = prevPhotoMap.get(emp.id) || {};
+
         return {
           ...emp,
+          avatar_url: cachedAvatars[emp.id] || '',
           entry,
           approvedLeave,
           leaveReason,
@@ -198,67 +247,156 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
           attendanceStatus,
           checkInTime,
           checkOutTime,
-          checkInPhoto,
-          checkOutPhoto,
+          checkInPhoto: prevPhotos.checkInPhoto || null,
+          checkOutPhoto: prevPhotos.checkOutPhoto || null,
           lateMinutes
         };
       });
 
+      dailyAttendanceCache[cacheKey] = combined;
       setEmployees(combined);
+      setLoading(false); // แสดงผลทันทีไม่ต้องรอรูปถ่าย!
+
+      // จังหวะที่ 2: แอบดึงรูปโปรไฟล์ (ถ้ายังไม่แคช) และรูปถ่ายเข้า-ออกงานเบื้องหลัง
+      const bgPromises = [];
+
+      if (!avatarCacheByShop[shopId] && selectedBranch?.id) {
+        bgPromises.push(
+          supabase
+            .from('users')
+            .select('id, avatar_url')
+            .eq('role', 'employee')
+            .eq('shop_id', selectedBranch.id)
+            .not('avatar_url', 'is', null)
+            .then(({ data }) => {
+              const map = {};
+              (data || []).forEach((r) => {
+                map[r.id] = r.avatar_url;
+              });
+              avatarCacheByShop[shopId] = map;
+              return map;
+            })
+        );
+      } else {
+        bgPromises.push(Promise.resolve(avatarCacheByShop[shopId] || {}));
+      }
+
+      if (timeEntries.length > 0) {
+        let photoQuery = supabase
+          .from('time_entries')
+          .select('id, check_in_photo, check_out_photo')
+          .gte('created_at', startIso)
+          .lte('created_at', endIso);
+        if (selectedBranch?.id) photoQuery = photoQuery.eq('shop_id', selectedBranch.id);
+
+        bgPromises.push(
+          photoQuery.then(({ data }) => {
+            const photoMap = {};
+            (data || []).forEach((p) => {
+              photoMap[p.id] = {
+                checkInPhoto: p.check_in_photo || null,
+                checkOutPhoto: p.check_out_photo || null
+              };
+            });
+            return photoMap;
+          })
+        );
+      } else {
+        bgPromises.push(Promise.resolve({}));
+      }
+
+      Promise.all(bgPromises)
+        .then(([avatarMap, photoMap]) => {
+          setEmployees((prev) => {
+            const merged = prev.map((emp) => {
+              const photos = emp.entry ? photoMap[emp.entry.id] : null;
+              return {
+                ...emp,
+                avatar_url: avatarMap[emp.id] || emp.avatar_url || '',
+                checkInPhoto: photos ? photos.checkInPhoto : emp.checkInPhoto,
+                checkOutPhoto: photos ? photos.checkOutPhoto : emp.checkOutPhoto
+              };
+            });
+            dailyAttendanceCache[cacheKey] = merged;
+            return merged;
+          });
+        })
+        .catch(() => {});
     } catch (err) {
       console.error('Error fetching daily attendance:', err);
-    } finally {
       setLoading(false);
     }
   };
 
-  // 2. ดึงประวัติการเข้า-ออกงานย้อนหลังทั้งเดือน
-  const fetchMonthlyHistory = async () => {
-    setLoading(true);
+  // 2. ดึงประวัติการเข้า-ออกงานย้อนหลังทั้งเดือน (ยิงพร้อมกัน + โหลดรูปเบื้องหลัง)
+  const fetchMonthlyHistory = async (forceRefresh = false) => {
+    const shopId = selectedBranch?.id || 'default';
+    const monthKey = selectedMonth || getLocalTodayStr().slice(0, 7);
+    const cacheKey = `${shopId}_${monthKey}`;
+
+    if (!forceRefresh && monthlyHistoryCache[cacheKey]) {
+      setEmployees(monthlyHistoryCache[cacheKey].employees);
+      setMonthlyRecords(monthlyHistoryCache[cacheKey].records);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+
     try {
-      const shopId = selectedBranch?.id;
-      const [y, m] = (selectedMonth || getLocalTodayStr().slice(0, 7)).split('-').map(Number);
+      const [y, m] = monthKey.split('-').map(Number);
       const startOfMonth = new Date(y, m - 1, 1, 0, 0, 0, 0);
       const endOfMonth = new Date(y, m, 0, 23, 59, 59, 999);
+      const startIso = startOfMonth.toISOString();
+      const endIso = endOfMonth.toISOString();
 
-      let empQuery = supabase.from('users').select('*, shops(*)').eq('role', 'employee').eq('status', 'approved');
-      if (shopId) empQuery = empQuery.eq('shop_id', shopId);
-      const { data: empList } = await empQuery;
-      setEmployees(empList || []);
-
-      const empMap = {};
-      (empList || []).forEach((e) => {
-        empMap[e.id] = e;
-      });
+      let empQuery = supabase
+        .from('users')
+        .select('id, name, position, work_start, status, shops(default_work_start)')
+        .eq('role', 'employee')
+        .eq('status', 'approved');
+      if (selectedBranch?.id) empQuery = empQuery.eq('shop_id', selectedBranch.id);
 
       let schedQuery = supabase
         .from('employee_schedules')
         .select('employee_id, work_date, start_time, end_time, shift_name')
-        .gte('work_date', toLocalDateStr(startOfMonth.toISOString()))
-        .lte('work_date', toLocalDateStr(endOfMonth.toISOString()));
-      if (shopId) schedQuery = schedQuery.eq('shop_id', shopId);
-      const { data: monthSchedules } = await schedQuery;
+        .gte('work_date', toLocalDateStr(startIso))
+        .lte('work_date', toLocalDateStr(endIso));
+      if (selectedBranch?.id) schedQuery = schedQuery.eq('shop_id', selectedBranch.id);
+
+      // จังหวะที่ 1: ยิง 3 ตารางพร้อมกัน
+      const [empRes, schedRes, timeRes] = await Promise.all([
+        empQuery,
+        schedQuery,
+        fetchTimeEntriesLight(selectedBranch?.id, startIso, endIso, true)
+      ]);
+
+      if (timeRes.error) throw timeRes.error;
+
+      const empList = empRes.data || [];
+      setEmployees(empList);
+
+      const empMap = {};
+      empList.forEach((e) => {
+        empMap[e.id] = e;
+      });
 
       const schedMap = {};
-      (monthSchedules || []).forEach((s) => {
+      (schedRes.data || []).forEach((s) => {
         schedMap[`${s.employee_id}_${s.work_date}`] = s;
       });
 
-      let timeQuery = supabase
-        .from('time_entries')
-        .select('*')
-        .gte('created_at', startOfMonth.toISOString())
-        .lte('created_at', endOfMonth.toISOString())
-        .order('created_at', { ascending: false });
-      if (shopId) timeQuery = timeQuery.eq('shop_id', shopId);
+      const cachedAvatars = avatarCacheByShop[shopId] || {};
+      const prevPhotoMap = new Map(
+        (monthlyHistoryCache[cacheKey]?.records || []).map((r) => [
+          r.id,
+          { checkInPhoto: r.checkInPhoto, checkOutPhoto: r.checkOutPhoto }
+        ])
+      );
 
-      const { data: entries, error: timeErr } = await timeQuery;
-      if (timeErr) throw timeErr;
-
-      const mappedRecords = (entries || []).map((entry) => {
+      const mappedRecords = (timeRes.data || []).map((entry) => {
         const emp = empMap[entry.user_id] || {};
-        const checkInTime = entry.created_at || entry.clock_in || entry.check_in;
-        const checkOutTime = entry.check_out || entry.clock_out || null;
+        const checkInTime = entry.created_at || entry.clock_in;
+        const checkOutTime = entry.clock_out || null;
         const workDate = toLocalDateStr(checkInTime);
         const daySched = schedMap[`${entry.user_id}_${workDate}`];
 
@@ -266,18 +404,19 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
           daySched?.start_time || emp.work_start || emp.shops?.default_work_start || '16:00';
         const lateMinutes = calculateLateMinutes(checkInTime, effectiveStart);
         const { hours, isIncomplete } = calculateEntryHours(entry);
+        const prevPhotos = prevPhotoMap.get(entry.id) || {};
 
         return {
           ...entry,
           empName: emp.name || 'ไม่ระบุชื่อ',
           empPosition: emp.position || 'พนักงาน',
-          empAvatar: emp.avatar_url || null,
+          empAvatar: cachedAvatars[entry.user_id] || null,
           workDate,
           shiftStart: effectiveStart,
           checkInTime,
           checkOutTime,
-          checkInPhoto: entry.check_in_photo || null,
-          checkOutPhoto: entry.check_out_photo || null,
+          checkInPhoto: prevPhotos.checkInPhoto || null,
+          checkOutPhoto: prevPhotos.checkOutPhoto || null,
           lateMinutes,
           hoursWorked: Number(hours.toFixed(2)),
           isIncomplete,
@@ -285,10 +424,83 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
         };
       });
 
+      monthlyHistoryCache[cacheKey] = {
+        employees: empList,
+        records: mappedRecords
+      };
+
       setMonthlyRecords(mappedRecords);
+      setLoading(false); // แสดงประวัติทันทีไม่ต้องรอรูป!
+
+      // จังหวะที่ 2: แอบดึงรูปโปรไฟล์และรูปถ่ายเช็กอินของเดือนนี้เบื้องหลัง
+      const bgPromises = [];
+
+      if (!avatarCacheByShop[shopId] && selectedBranch?.id) {
+        bgPromises.push(
+          supabase
+            .from('users')
+            .select('id, avatar_url')
+            .eq('role', 'employee')
+            .eq('shop_id', selectedBranch.id)
+            .not('avatar_url', 'is', null)
+            .then(({ data }) => {
+              const map = {};
+              (data || []).forEach((r) => {
+                map[r.id] = r.avatar_url;
+              });
+              avatarCacheByShop[shopId] = map;
+              return map;
+            })
+        );
+      } else {
+        bgPromises.push(Promise.resolve(avatarCacheByShop[shopId] || {}));
+      }
+
+      if (mappedRecords.length > 0) {
+        let photoQuery = supabase
+          .from('time_entries')
+          .select('id, check_in_photo, check_out_photo')
+          .gte('created_at', startIso)
+          .lte('created_at', endIso);
+        if (selectedBranch?.id) photoQuery = photoQuery.eq('shop_id', selectedBranch.id);
+
+        bgPromises.push(
+          photoQuery.then(({ data }) => {
+            const photoMap = {};
+            (data || []).forEach((p) => {
+              photoMap[p.id] = {
+                checkInPhoto: p.check_in_photo || null,
+                checkOutPhoto: p.check_out_photo || null
+              };
+            });
+            return photoMap;
+          })
+        );
+      } else {
+        bgPromises.push(Promise.resolve({}));
+      }
+
+      Promise.all(bgPromises)
+        .then(([avatarMap, photoMap]) => {
+          setMonthlyRecords((prev) => {
+            const merged = prev.map((rec) => {
+              const photos = photoMap[rec.id];
+              return {
+                ...rec,
+                empAvatar: avatarMap[rec.user_id] || rec.empAvatar || null,
+                checkInPhoto: photos ? photos.checkInPhoto : rec.checkInPhoto,
+                checkOutPhoto: photos ? photos.checkOutPhoto : rec.checkOutPhoto
+              };
+            });
+            if (monthlyHistoryCache[cacheKey]) {
+              monthlyHistoryCache[cacheKey].records = merged;
+            }
+            return merged;
+          });
+        })
+        .catch(() => {});
     } catch (err) {
       console.error('Error fetching monthly attendance history:', err);
-    } finally {
       setLoading(false);
     }
   };
@@ -307,7 +519,6 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
     const [hh, mm] = timeStr.split(':').map(Number);
     const dt = new Date(y, m - 1, d, hh, mm, 0, 0);
 
-    // ถ้าเป็นเวลาออกงาน และน้อยกว่าเวลาเข้างาน (เช่น เข้า 16:00 ออก 00:30) ให้บวก 1 วันอัตโนมัติ
     if (baseInTimeStr) {
       const [inH, inM] = baseInTimeStr.split(':').map(Number);
       if (hh * 60 + mm < inH * 60 + inM) {
@@ -364,7 +575,7 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
     };
   };
 
-  // เปิด Modal เพิ่มการลงเวลาย้อนหลัง (ดึงเวลาตามกะจริงของวันที่เลือกให้อัตโนมัติ)
+  // เปิด Modal เพิ่มการลงเวลาย้อนหลัง
   const openCreateModal = async (presetEmp = null) => {
     const targetEmp = presetEmp || employees[0] || null;
     const defaultDate = viewMode === 'daily' ? selectedDate : `${selectedMonth}-01`;
@@ -399,7 +610,7 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
   // เปิด Modal แก้ไขการลงเวลา
   const openEditModal = async ({ entry, userId, empName, workDate, defaultStart }) => {
     const inIso = entry.created_at || entry.clock_in;
-    const outIso = entry.check_out || entry.clock_out;
+    const outIso = entry.clock_out;
     const targetDate = workDate || toLocalDateStr(inIso) || selectedDate;
 
     setEntryModal({
@@ -423,6 +634,17 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
     }));
   };
 
+  // ล้างแคชที่เกี่ยวข้องหลังมีการเพิ่ม/แก้ไข/ลบข้อมูล
+  const invalidateCachesForDate = (dateStr) => {
+    const shopId = selectedBranch?.id || 'default';
+    if (dateStr) {
+      delete dailyAttendanceCache[`${shopId}_${dateStr}`];
+      delete monthlyHistoryCache[`${shopId}_${dateStr.slice(0, 7)}`];
+    }
+    delete dailyAttendanceCache[`${shopId}_${selectedDate}`];
+    delete monthlyHistoryCache[`${shopId}_${selectedMonth}`];
+  };
+
   // บันทึกการแก้ไข หรือ เพิ่มการลงเวลาย้อนหลัง
   const handleSaveEntry = async (e) => {
     e.preventDefault();
@@ -443,7 +665,6 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
         ? buildLocalDateTimeIso(entryModal.workDate, entryModal.checkOutTime, entryModal.checkInTime)
         : null;
 
-      // ดึงเวลาเข้ากะจริงของพนักงานในวันที่เลือก (เช็ก employee_schedules ก่อนเสมอ)
       const shiftInfo = await resolveEmployeeShiftForDate(entryModal.userId, entryModal.workDate);
       const lateMins = calculateLateMinutes(checkInIso, shiftInfo.startTime);
       const computedStatus = lateMins > 0 ? 'late' : 'on_time';
@@ -451,7 +672,6 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
       const basePayload = {
         created_at: checkInIso,
         clock_in: checkInIso,
-        check_out: checkOutIso,
         clock_out: checkOutIso,
         status: computedStatus
       };
@@ -504,11 +724,12 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
         showToast('บันทึกการแก้ไขเวลาทำงานเรียบร้อย');
       }
 
+      invalidateCachesForDate(entryModal.workDate);
       setEntryModal((prev) => ({ ...prev, open: false }));
       if (viewMode === 'daily') {
-        await fetchDailyAttendance();
+        await fetchDailyAttendance(true);
       } else {
-        await fetchMonthlyHistory();
+        await fetchMonthlyHistory(true);
       }
     } catch (err) {
       showToast('เกิดข้อผิดพลาดในการบันทึก: ' + err.message, 'error');
@@ -533,12 +754,13 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
 
       if (error) throw error;
 
+      invalidateCachesForDate(deleteTarget.workDate);
       setDeleteTarget(null);
       showToast('ลบรายการลงเวลาเรียบร้อยแล้ว');
       if (viewMode === 'daily') {
-        await fetchDailyAttendance();
+        await fetchDailyAttendance(true);
       } else {
-        await fetchMonthlyHistory();
+        await fetchMonthlyHistory(true);
       }
     } catch (err) {
       showToast('ไม่สามารถลบข้อมูลได้: ' + err.message, 'error');
@@ -807,7 +1029,7 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
               </div>
 
               <p className="text-[11px] text-gray-400 bg-gray-50 p-2.5 rounded-xl border border-gray-100">
-                - หากเวลาออกงานน้อยกว่าเวลาเข้างาน (เช่น เข้า 16:00 ออก 00:30) ระบบจะนับเป็นวันถัดไปอัตโนมัติ และคำนวณนาทีมาสายใหม่ตามตารางกะของวันนั้น
+                • หากเวลาออกงานน้อยกว่าเวลาเข้างาน (เช่น เข้า 16:00 ออก 00:30) ระบบจะนับเป็นวันถัดไปอัตโนมัติ และคำนวณนาทีมาสายใหม่ตามตารางกะของวันนั้น
               </p>
 
               {/* หมายเหตุการแก้ไข */}

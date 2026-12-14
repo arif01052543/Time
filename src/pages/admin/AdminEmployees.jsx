@@ -130,24 +130,51 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
     }
 
     try {
-      // ไม่ดึง qr_code_url ออกมาตอนโหลดหน้ารายการ (ลดขนาดข้อมูลมหาศาล) ค่อยโหลดตอนกดแก้ไข
+      // จังหวะที่ 1: ดึงเฉพาะข้อมูลตัวหนังสือ (ตัดทั้ง qr_code_url และ avatar_url ออก) เพื่อให้หน้าเว็บขึ้นทันที
       const { data, error } = await runWithRetry(() =>
         supabase
           .from('users')
-          .select('id, name, pin_code, position, employment_type, salary_rate, late_penalty_rate, bank_name, bank_account_no, bank_account_name, avatar_url, status, created_at')
+          .select('id, name, pin_code, position, employment_type, salary_rate, late_penalty_rate, bank_name, bank_account_no, bank_account_name, status, created_at')
           .eq('role', 'employee')
           .eq('shop_id', shopId)
           .order('created_at', { ascending: false })
       );
 
       if (error) throw error;
-      const list = data || [];
+
+      // เก็บ avatar_url เดิมจาก Cache ไว้ก่อน (ถ้ามี) รูปจะได้ไม่กะพริบ
+      const prevMap = new Map((employeesCache[shopId] || []).map((e) => [e.id, e.avatar_url]));
+      const list = (data || []).map((emp) => ({
+        ...emp,
+        avatar_url: prevMap.get(emp.id) || ''
+      }));
+
       employeesCache[shopId] = list;
       setEmployees(list);
+      setLoading(false); // ปิดหน้าโหลดทันทีไม่ต้องรอรูป!
+
+      // จังหวะที่ 2: แอบดึง avatar_url เบื้องหลังแล้วค่อยๆ เติมลงการ์ด
+      supabase
+        .from('users')
+        .select('id, avatar_url')
+        .eq('role', 'employee')
+        .eq('shop_id', shopId)
+        .not('avatar_url', 'is', null)
+        .then(({ data: avatarRows }) => {
+          if (!avatarRows || avatarRows.length === 0) return;
+          const avatarMap = new Map(avatarRows.map((r) => [r.id, r.avatar_url]));
+          setEmployees((prev) => {
+            const merged = prev.map((emp) =>
+              avatarMap.has(emp.id) ? { ...emp, avatar_url: avatarMap.get(emp.id) } : emp
+            );
+            employeesCache[shopId] = merged;
+            return merged;
+          });
+        })
+        .catch(() => {});
     } catch (err) {
       console.error('Error fetching employees:', err);
       showToast(formatFriendlyError(err), 'error');
-    } finally {
       setLoading(false);
     }
   };
@@ -184,20 +211,24 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
     });
     setShowModal(true);
 
-    // ดึง qr_code_url เดิมของพนักงานคนนี้เพื่อป้องกันการเขียนทับเป็น null ตอนกดบันทึก
-    if (!emp.qr_code_url && emp.id) {
+    // ดึง qr_code_url และ avatar_url เดิม (เผื่อกดแก้ไขก่อนรูปเบื้องหลังโหลดเสร็จ) ป้องกันการเขียนทับเป็น null
+    if ((!emp.qr_code_url || !emp.avatar_url) && emp.id) {
       try {
         const { data } = await supabase
           .from('users')
-          .select('qr_code_url')
+          .select('qr_code_url, avatar_url')
           .eq('id', emp.id)
           .single();
 
-        if (data?.qr_code_url) {
-          setFormData((prev) => ({ ...prev, qr_code_url: data.qr_code_url }));
+        if (data) {
+          setFormData((prev) => ({
+            ...prev,
+            qr_code_url: prev.qr_code_url || data.qr_code_url || '',
+            avatar_url: prev.avatar_url || data.avatar_url || ''
+          }));
         }
       } catch (err) {
-        console.error('Error fetching employee QR code:', err);
+        console.error('Error fetching employee images:', err);
       }
     }
   };
@@ -206,7 +237,10 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const compressedDataUrl = await compressImageFile(file, 480, 0.8);
+      // รูปโปรไฟล์ใช้แค่ 200px ก็คมชัดแล้ว (ลดขนาดไฟล์ Base64 ลงมหาศาล)
+      const maxWidth = fieldName === 'avatar_url' ? 200 : 480;
+      const quality = fieldName === 'avatar_url' ? 0.7 : 0.8;
+      const compressedDataUrl = await compressImageFile(file, maxWidth, quality);
       setFormData((prev) => ({ ...prev, [fieldName]: compressedDataUrl }));
     } catch {
       const reader = new FileReader();

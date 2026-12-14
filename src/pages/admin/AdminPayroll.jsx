@@ -19,6 +19,30 @@ import PayslipImagePreviewModal from './payroll/PayslipImagePreviewModal';
 
 // แคชข้อมูลชั่วคราวในหน่วยความจำ เพื่อให้สลับแท็บกลับมาแสดงผลได้ทันทีโดยไม่ต้องรอหน้าขาว
 const payrollCache = {};
+// แคชรูปโปรไฟล์แยกตามรหัสร้าน (เปลี่ยนเดือน/งวด ไม่ต้องโหลดรูปซ้ำ)
+const avatarCacheByShop = {};
+
+// ย่อขนาดรูปสลิปโอนเงินก่อนแปลงเป็น Base64 ให้บันทึกไวและไม่หนักฐานข้อมูล
+const compressSlipImage = (file, maxWidth = 800, quality = 0.75) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const img = new window.Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxWidth / img.width);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.onerror = reject;
+      img.src = event.target.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
 
 export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
   const [employees, setEmployees] = useState([]);
@@ -118,7 +142,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
     loadAllPayrollData();
   }, [selectedBranch, selectedMonth, selectedPeriod, customStart, customEnd]);
 
-  // ดึงข้อมูลทั้งหมดพร้อมกันในรอบเดียว (4 Queries แบบไม่ดึงรูป Base64 ขนาดใหญ่)
+  // ดึงข้อมูลทั้งหมดพร้อมกันในรอบเดียว (ตัดรูป Base64 ออกทั้งหมดเพื่อให้คำนวณและแสดงผลทันที)
   const loadAllPayrollData = async () => {
     if (!selectedBranch?.id) {
       setEmployees([]);
@@ -127,8 +151,9 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
       return;
     }
 
+    const shopId = selectedBranch.id;
     const periodKey = getActivePeriodKey();
-    const cacheKey = `${selectedBranch.id}_${selectedMonth}_${periodKey}`;
+    const cacheKey = `${shopId}_${selectedMonth}_${periodKey}`;
 
     if (payrollCache[cacheKey]) {
       setEmployees(payrollCache[cacheKey].employees);
@@ -145,29 +170,29 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
       const startDateStr = toLocalDateStr(startIso);
       const endDateStr = toLocalDateStr(endIso);
 
-      // ยิง 4 ตารางพร้อมกันทีเดียว (ไม่ดึง qr_code_url และ transfer_slip_url จนกว่าจะกดเปิด Modal)
+      // จังหวะที่ 1: ยิง 5 ตารางพร้อมกันทีเดียว (ไม่ดึง avatar_url, qr_code_url, transfer_slip_url)
       const [empRes, schedRes, timeRes, advRes, paidRes] = await Promise.all([
         supabase
           .from('users')
-          .select('id, name, position, employment_type, salary_rate, late_penalty_rate, work_start, bank_name, bank_account_no, bank_account_name, avatar_url, status')
+          .select('id, name, position, employment_type, salary_rate, late_penalty_rate, work_start, bank_name, bank_account_no, bank_account_name, status')
           .eq('role', 'employee')
-          .eq('shop_id', selectedBranch.id),
+          .eq('shop_id', shopId),
         supabase
           .from('employee_schedules')
           .select('employee_id, work_date, start_time, is_off_day')
-          .eq('shop_id', selectedBranch.id)
+          .eq('shop_id', shopId)
           .gte('work_date', startDateStr)
           .lte('work_date', endDateStr),
         supabase
           .from('time_entries')
           .select('user_id, clock_in, clock_out, created_at')
-          .eq('shop_id', selectedBranch.id)
+          .eq('shop_id', shopId)
           .gte('created_at', startIso)
           .lte('created_at', endIso),
         supabase
           .from('advances')
           .select('user_id, amount')
-          .eq('shop_id', selectedBranch.id)
+          .eq('shop_id', shopId)
           .eq('status', 'approved')
           .gte('created_at', startIso)
           .lte('created_at', endIso),
@@ -176,7 +201,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
           .select('id, user_id, created_at, gross_amount, late_penalty, advance_deduction, net_amount')
           .eq('month', selectedMonth)
           .eq('period', periodKey)
-          .eq('shop_id', selectedBranch.id)
+          .eq('shop_id', shopId)
       ]);
 
       if (empRes.error) throw empRes.error;
@@ -198,6 +223,8 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
         if (!advancesByUser[adv.user_id]) advancesByUser[adv.user_id] = [];
         advancesByUser[adv.user_id].push(adv);
       });
+
+      const cachedAvatars = avatarCacheByShop[shopId] || {};
 
       const updatedEmps = (empRes.data || []).map((emp) => {
         const entries = entriesByUser[emp.id] || [];
@@ -237,6 +264,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
 
         return {
           ...emp,
+          avatar_url: cachedAvatars[emp.id] || '',
           daysWorked,
           hoursWorked,
           incompleteShifts,
@@ -269,9 +297,38 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
 
       setEmployees(updatedEmps);
       setPaidRecords(recordMap);
+      setLoading(false); // แสดงผลตัวเลขเงินเดือนทันทีไม่ต้องรอรูป!
+
+      // จังหวะที่ 2: แอบดึง avatar_url เบื้องหลัง (ทำเฉพาะเมื่อยังไม่มีใน Cache ของร้านนี้)
+      if (!avatarCacheByShop[shopId]) {
+        supabase
+          .from('users')
+          .select('id, avatar_url')
+          .eq('role', 'employee')
+          .eq('shop_id', shopId)
+          .not('avatar_url', 'is', null)
+          .then(({ data: avatarRows }) => {
+            const avatarMap = {};
+            (avatarRows || []).forEach((r) => {
+              avatarMap[r.id] = r.avatar_url;
+            });
+            avatarCacheByShop[shopId] = avatarMap;
+
+            if (Object.keys(avatarMap).length === 0) return;
+            setEmployees((prev) => {
+              const merged = prev.map((emp) =>
+                avatarMap[emp.id] ? { ...emp, avatar_url: avatarMap[emp.id] } : emp
+              );
+              if (payrollCache[cacheKey]) {
+                payrollCache[cacheKey].employees = merged;
+              }
+              return merged;
+            });
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       console.error('Error calculating payroll:', err);
-    } finally {
       setLoading(false);
     }
   };
@@ -341,9 +398,13 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
     }
   };
 
-  const handleSlipUpload = (e) => {
-    const file = e.target.files[0];
-    if (file) {
+  const handleSlipUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressSlipImage(file, 800, 0.75);
+      setTransferSlip(compressed);
+    } catch {
       const reader = new FileReader();
       reader.onloadend = () => setTransferSlip(reader.result);
       reader.readAsDataURL(file);
