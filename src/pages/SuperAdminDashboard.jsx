@@ -23,6 +23,30 @@ const normalizeDateInput = (dateVal) => {
   return String(dateVal).slice(0, 10);
 };
 
+// บวกวันต่อจากวันหมดอายุเดิม (ถ้ายังไม่หมดอายุ) หรือเริ่มนับจากวันนี้ถ้าหมดอายุไปแล้ว/ยังไม่กำหนดวัน
+const addDaysFromBase = (baseDateStr, offsetDays = 0) => {
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  let base = today;
+
+  const clean = normalizeDateInput(baseDateStr);
+  if (clean) {
+    const parts = clean.split('-').map(Number);
+    if (parts.length === 3 && !parts.some(isNaN)) {
+      const candidate = new Date(parts[0], parts[1] - 1, parts[2]);
+      if (candidate > today) {
+        base = candidate;
+      }
+    }
+  }
+
+  base.setDate(base.getDate() + offsetDays);
+  const y = base.getFullYear();
+  const m = String(base.getMonth() + 1).padStart(2, '0');
+  const day = String(base.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
+
 // คำนวณจำนวนวันที่เหลือก่อนหมดอายุ (ติดลบ = เลยกำหนดแล้ว)
 const getDaysRemaining = (dateStr) => {
   const clean = normalizeDateInput(dateStr);
@@ -382,17 +406,18 @@ export default function SuperAdminDashboard({ onBack }) {
     }
   };
 
-  // เปิดหน้าต่างอัปเกรดจากทดลองใช้ -> ใช้งานจริง
+  // เปิดหน้าต่างอัปเกรดจากทดลองใช้ -> ใช้งานจริง (บวกต่อจากวันหมดอายุเดิมหากยังไม่หมด)
   const openUpgradeModal = (shop) => {
     setUpgradeModalShop(shop);
     setUpgradePlanMode('monthly');
-    setUpgradeExpireDate(getLocalDateStr(30));
+    setUpgradeExpireDate(addDaysFromBase(shop.expire_date, 30));
   };
 
   const handleSelectUpgradeMode = (mode) => {
     setUpgradePlanMode(mode);
-    if (mode === 'monthly') setUpgradeExpireDate(getLocalDateStr(30));
-    else if (mode === 'yearly') setUpgradeExpireDate(getLocalDateStr(365));
+    const baseDate = upgradeModalShop?.expire_date;
+    if (mode === 'monthly') setUpgradeExpireDate(addDaysFromBase(baseDate, 30));
+    else if (mode === 'yearly') setUpgradeExpireDate(addDaysFromBase(baseDate, 365));
     else if (mode === 'lifetime') setUpgradeExpireDate('');
   };
 
@@ -1287,6 +1312,11 @@ export default function SuperAdminDashboard({ onBack }) {
               {upgradePlanMode !== 'lifetime' && (
                 <div>
                   <label className="font-bold text-gray-700 block mb-1">วันหมดอายุรอบบิลใหม่ (ปรับเองได้)</label>
+                  {(getDaysRemaining(upgradeModalShop.expire_date) ?? 0) > 0 && (
+                    <p className="text-[11px] text-emerald-700 mb-1.5">
+                      บวกแถมต่อจากวันหมดอายุเดิม ({formatDateThai(upgradeModalShop.expire_date)} • เหลือ {getDaysRemaining(upgradeModalShop.expire_date)} วัน)
+                    </p>
+                  )}
                   <input
                     type="date"
                     value={upgradeExpireDate}
@@ -1462,21 +1492,21 @@ export default function SuperAdminDashboard({ onBack }) {
                   <div className="flex items-center space-x-1">
                     <button
                       type="button"
-                      onClick={() => setEditForm({ ...editForm, expire_date: getLocalDateStr(7) })}
+                      onClick={() => setEditForm((prev) => ({ ...prev, expire_date: addDaysFromBase(prev.expire_date, 7) }))}
                       className="text-[10px] px-2 py-0.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-md font-bold cursor-pointer"
                     >
                       +7 วัน
                     </button>
                     <button
                       type="button"
-                      onClick={() => setEditForm({ ...editForm, expire_date: getLocalDateStr(30) })}
+                      onClick={() => setEditForm((prev) => ({ ...prev, expire_date: addDaysFromBase(prev.expire_date, 30) }))}
                       className="text-[10px] px-2 py-0.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-md font-bold cursor-pointer"
                     >
                       +30 วัน
                     </button>
                     <button
                       type="button"
-                      onClick={() => setEditForm({ ...editForm, expire_date: getLocalDateStr(365) })}
+                      onClick={() => setEditForm((prev) => ({ ...prev, expire_date: addDaysFromBase(prev.expire_date, 365) }))}
                       className="text-[10px] px-2 py-0.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-md font-bold cursor-pointer"
                     >
                       +1 ปี
@@ -1484,7 +1514,7 @@ export default function SuperAdminDashboard({ onBack }) {
                     {editForm.expire_date && (
                       <button
                         type="button"
-                        onClick={() => setEditForm({ ...editForm, expire_date: '' })}
+                        onClick={() => setEditForm((prev) => ({ ...prev, expire_date: '' }))}
                         className="text-[11px] text-red-500 hover:underline cursor-pointer ml-1"
                       >
                         ล้าง
