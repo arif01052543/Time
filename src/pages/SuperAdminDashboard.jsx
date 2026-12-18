@@ -3,30 +3,72 @@ import { supabase, setActiveShopId } from '../services/supabaseClient';
 import {
   ShieldCheck, Store, UserPlus, Lock, Unlock, Copy, Check,
   LogOut, Calendar, Users, RefreshCw, KeyRound, Plus, X,
-  Pencil, Trash2, Search, ChevronDown, ChevronUp, Hash
+  Pencil, Trash2, Search, ChevronDown, ChevronUp, Hash,
+  Sparkles, Crown, AlertCircle, ArrowUpRight
 } from 'lucide-react';
+
+// สร้างสตริงวันที่ YYYY-MM-DD ตามเวลาท้องถิ่น บวกเพิ่มได้ตามจำนวนวัน
+const getLocalDateStr = (offsetDays = 0) => {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
+
+// ตัดเฉพาะส่วน YYYY-MM-DD สำหรับใส่ใน <input type="date" />
+const normalizeDateInput = (dateVal) => {
+  if (!dateVal) return '';
+  return String(dateVal).slice(0, 10);
+};
+
+// คำนวณจำนวนวันที่เหลือก่อนหมดอายุ (ติดลบ = เลยกำหนดแล้ว)
+const getDaysRemaining = (dateStr) => {
+  const clean = normalizeDateInput(dateStr);
+  if (!clean) return null;
+  const parts = clean.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(isNaN)) return null;
+  const [y, m, d] = parts;
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const target = new Date(y, m - 1, d);
+  return Math.round((target - today) / (1000 * 60 * 60 * 24));
+};
+
+// แปลงวันที่เป็นรูปแบบไทยสั้นๆ สำหรับแสดงผลและใส่ข้อความเชิญ
+const formatDateThai = (dateStr) => {
+  const clean = normalizeDateInput(dateStr);
+  if (!clean) return '';
+  const [y, m, d] = clean.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  return dt.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
+};
 
 export default function SuperAdminDashboard({ onBack }) {
   const [masterKey, setMasterKey] = useState('');
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [tenants, setTenants] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [planColumnReady, setPlanColumnReady] = useState(true);
   const [copiedId, setCopiedId] = useState('');
   const [copiedShopCodeId, setCopiedShopCodeId] = useState('');
 
   // ค้นหา, ตัวกรอง และเปิด-ปิดฟอร์มสร้างลูกค้าใหม่
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'active' | 'suspended'
+  const [planFilter, setPlanFilter] = useState('all'); // 'all' | 'trial' | 'paid' | 'expiring'
   const [showCreateForm, setShowCreateForm] = useState(false);
 
-  // ฟอร์มสร้างลูกค้าใหม่
-  const [newTenant, setNewTenant] = useState({
+  // ฟอร์มสร้างลูกค้าใหม่ (ค่าเริ่มต้น: ทดลองใช้ 7 วัน)
+  const [newTenant, setNewTenant] = useState(() => ({
     shop_name: '',
     admin_name: '',
     admin_pin: '',
     max_branches: 1,
-    expire_date: ''
-  });
+    plan_type: 'trial',
+    expire_date: getLocalDateStr(7)
+  }));
   const [creating, setCreating] = useState(false);
 
   // State สำหรับเพิ่มสาขาให้ลูกค้าเดิม
@@ -40,10 +82,17 @@ export default function SuperAdminDashboard({ onBack }) {
     shop_name: '',
     admin_name: '',
     admin_pin: '',
+    plan_type: 'paid',
     expire_date: '',
     subscription_status: 'active'
   });
   const [savingEdit, setSavingEdit] = useState(false);
+
+  // State สำหรับอัปเกรดจากทดลองใช้ -> ใช้งานจริง
+  const [upgradeModalShop, setUpgradeModalShop] = useState(null);
+  const [upgradePlanMode, setUpgradePlanMode] = useState('monthly'); // 'monthly' | 'yearly' | 'lifetime' | 'custom'
+  const [upgradeExpireDate, setUpgradeExpireDate] = useState('');
+  const [upgrading, setUpgrading] = useState(false);
 
   // State สำหรับสถานะกำลังลบ
   const [deletingShopId, setDeletingShopId] = useState('');
@@ -71,7 +120,31 @@ export default function SuperAdminDashboard({ onBack }) {
         p_master_key: keyToUse.trim()
       });
       if (error) throw error;
-      setTenants(data || []);
+
+      // ดึง plan_type มาผูกเพิ่มจากตาราง shops โดยไม่ต้องแก้ไข RPC เดิม
+      const { data: planRows, error: planErr } = await supabase
+        .from('shops')
+        .select('id, plan_type');
+
+      if (planErr) {
+        setPlanColumnReady(false);
+      } else {
+        setPlanColumnReady(true);
+      }
+
+      const planMap = {};
+      (planRows || []).forEach((s) => {
+        planMap[s.id] = s.plan_type === 'trial' ? 'trial' : 'paid';
+      });
+
+      const mergedTenants = (data || []).map((t) => ({
+        ...t,
+        plan_type: t.plan_type
+          ? (t.plan_type === 'trial' ? 'trial' : 'paid')
+          : (planMap[t.shop_id] || 'paid')
+      }));
+
+      setTenants(mergedTenants);
       setIsAuthenticated(true);
     } catch (err) {
       alert(err.message || 'รหัสผ่านไม่ถูกต้อง');
@@ -85,6 +158,14 @@ export default function SuperAdminDashboard({ onBack }) {
     e.preventDefault();
     if (!masterKey.trim()) return;
     fetchTenants(masterKey);
+  };
+
+  const handleSwitchNewTenantPlan = (type) => {
+    setNewTenant((prev) => ({
+      ...prev,
+      plan_type: type,
+      expire_date: type === 'trial' ? getLocalDateStr(7) : ''
+    }));
   };
 
   const handleCreateTenant = async (e) => {
@@ -107,13 +188,27 @@ export default function SuperAdminDashboard({ onBack }) {
       });
       if (error) throw error;
 
-      alert(`เปิดร้าน "${data.shop_name}" เรียบร้อยแล้ว!`);
+      // อัปเดตประเภทบัญชี (trial / paid) ให้ร้านที่เพิ่งสร้าง
+      const createdShopId = data?.shop_id || data?.id;
+      if (createdShopId && planColumnReady) {
+        const { error: planUpdateErr } = await supabase
+          .from('shops')
+          .update({ plan_type: newTenant.plan_type })
+          .eq('id', createdShopId);
+        if (planUpdateErr) {
+          console.error('Failed to update plan_type:', planUpdateErr);
+        }
+      }
+
+      const planLabel = newTenant.plan_type === 'trial' ? 'ทดลองใช้' : 'ใช้งานจริง';
+      alert(`เปิดร้าน "${data.shop_name}" (${planLabel}) เรียบร้อยแล้ว!`);
       setNewTenant({
         shop_name: '',
         admin_name: '',
         admin_pin: '',
         max_branches: 1,
-        expire_date: ''
+        plan_type: 'trial',
+        expire_date: getLocalDateStr(7)
       });
       setShowCreateForm(false);
       fetchTenants();
@@ -130,7 +225,7 @@ export default function SuperAdminDashboard({ onBack }) {
     setNewBranchName(`${shop.shop_name} สาขา 2`);
   };
 
-  // บันทึกสาขาใหม่ผูกกับเจ้าของร้านคนเดิม (พร้อมดึงพิกัดเริ่มต้นจากร้านต้นทาง)
+  // บันทึกสาขาใหม่ผูกกับเจ้าของร้านคนเดิม (พร้อมดึงพิกัดและประเภทบัญชีจากร้านต้นทาง)
   const handleAddBranch = async (e) => {
     e.preventDefault();
     if (!branchModalShop || !newBranchName.trim()) return;
@@ -183,16 +278,19 @@ export default function SuperAdminDashboard({ onBack }) {
         .eq('id', branchModalShop.shop_id)
         .is('owner_id', null);
 
+      const branchPayload = {
+        shop_name: newBranchName.trim(),
+        owner_id: ownerUser.id,
+        latitude: parentShop?.latitude ?? 0,
+        longitude: parentShop?.longitude ?? 0,
+        subscription_status: branchModalShop.subscription_status || 'active',
+        expire_date: branchModalShop.expire_date || null,
+        ...(planColumnReady ? { plan_type: branchModalShop.plan_type || 'paid' } : {})
+      };
+
       const { error: insertErr } = await supabase
         .from('shops')
-        .insert([{
-          shop_name: newBranchName.trim(),
-          owner_id: ownerUser.id,
-          latitude: parentShop?.latitude ?? 0,
-          longitude: parentShop?.longitude ?? 0,
-          subscription_status: branchModalShop.subscription_status || 'active',
-          expire_date: branchModalShop.expire_date || null
-        }]);
+        .insert([branchPayload]);
 
       if (insertErr) throw insertErr;
 
@@ -225,7 +323,8 @@ export default function SuperAdminDashboard({ onBack }) {
       shop_name: shop.shop_name || '',
       admin_name: shop.admin_name || '',
       admin_pin: shop.admin_pin || '',
-      expire_date: shop.expire_date || '',
+      plan_type: shop.plan_type === 'trial' ? 'trial' : 'paid',
+      expire_date: normalizeDateInput(shop.expire_date),
       subscription_status: shop.subscription_status || 'active'
     });
   };
@@ -246,13 +345,16 @@ export default function SuperAdminDashboard({ onBack }) {
     setSavingEdit(true);
     setActiveShopId('');
     try {
+      const shopPayload = {
+        shop_name: editForm.shop_name.trim(),
+        expire_date: editForm.expire_date || null,
+        subscription_status: editForm.subscription_status,
+        ...(planColumnReady ? { plan_type: editForm.plan_type } : {})
+      };
+
       const { error: shopErr } = await supabase
         .from('shops')
-        .update({
-          shop_name: editForm.shop_name.trim(),
-          expire_date: editForm.expire_date || null,
-          subscription_status: editForm.subscription_status
-        })
+        .update(shopPayload)
         .eq('id', editModalShop.shop_id);
 
       if (shopErr) throw shopErr;
@@ -277,6 +379,53 @@ export default function SuperAdminDashboard({ onBack }) {
       alert('แก้ไขข้อมูลไม่สำเร็จ: ' + err.message);
     } finally {
       setSavingEdit(false);
+    }
+  };
+
+  // เปิดหน้าต่างอัปเกรดจากทดลองใช้ -> ใช้งานจริง
+  const openUpgradeModal = (shop) => {
+    setUpgradeModalShop(shop);
+    setUpgradePlanMode('monthly');
+    setUpgradeExpireDate(getLocalDateStr(30));
+  };
+
+  const handleSelectUpgradeMode = (mode) => {
+    setUpgradePlanMode(mode);
+    if (mode === 'monthly') setUpgradeExpireDate(getLocalDateStr(30));
+    else if (mode === 'yearly') setUpgradeExpireDate(getLocalDateStr(365));
+    else if (mode === 'lifetime') setUpgradeExpireDate('');
+  };
+
+  const handleConfirmUpgrade = async (e) => {
+    e.preventDefault();
+    if (!upgradeModalShop) return;
+    if (!planColumnReady) {
+      alert('กรุณารันคำสั่ง SQL เพิ่มคอลัมน์ plan_type ใน Supabase ก่อนใช้งานปุ่มอัปเกรด');
+      return;
+    }
+
+    setUpgrading(true);
+    setActiveShopId('');
+    try {
+      const nextExpire = upgradePlanMode === 'lifetime' ? null : (upgradeExpireDate || null);
+      const { error } = await supabase
+        .from('shops')
+        .update({
+          plan_type: 'paid',
+          subscription_status: 'active',
+          expire_date: nextExpire
+        })
+        .eq('id', upgradeModalShop.shop_id);
+
+      if (error) throw error;
+
+      alert(`อัปเกรดร้าน "${upgradeModalShop.shop_name}" เป็นบัญชีใช้งานจริงเรียบร้อยแล้ว!`);
+      setUpgradeModalShop(null);
+      fetchTenants();
+    } catch (err) {
+      alert('อัปเกรดไม่สำเร็จ: ' + err.message);
+    } finally {
+      setUpgrading(false);
     }
   };
 
@@ -338,7 +487,12 @@ export default function SuperAdminDashboard({ onBack }) {
   };
 
   const handleCopyInvite = (shop) => {
-    const text = `เปิดระบบให้เรียบร้อยครับ นี่คือข้อมูลสำหรับเข้าใช้งานระบบ TimeTrack 🎉\nร้าน: ${shop.shop_name}\n\n🔗 ลิงก์เข้าใช้งานระบบ (ใช้ลิงก์เดียวกันทั้งเจ้าของร้านและพนักงาน):\n${window.location.origin}\n(แนะนำให้เปิดลิงก์ใน Safari หรือ Chrome แล้วกด "เพิ่มไปยังหน้าจอโฮม" เพื่อเก็บเป็นไอคอนแอปครับ)\n\n👨‍💼 สำหรับเจ้าของร้าน:\nเข้าลิงก์ด้านบน -> กดปุ่ม "เจ้าของร้าน" มุมขวาบน แล้วกรอกข้อมูลนี้:\n• ชื่อผู้ใช้งาน: ${shop.admin_name || '-'}\n• รหัสผ่าน: ${shop.admin_pin || '-'}\n\n👷‍♂️ สำหรับพนักงาน (ส่งลิงก์ด้านบนพร้อมรหัสร้านนี้ให้พนักงานสมัคร):\nเข้าลิงก์ด้านบน -> กดปุ่ม "ลงทะเบียนที่นี่" แล้วนำรหัสร้านด้านล่างไปวาง:\n${shop.shop_id}`;
+    const isTrial = shop.plan_type === 'trial';
+    const headerText = isTrial
+      ? `เปิดสิทธิ์ทดลองใช้งานระบบ TimeTrack ให้เรียบร้อยครับ 🎉\nร้าน: ${shop.shop_name}\nประเภทบัญชี: ทดลองใช้${shop.expire_date ? ` (หมดอายุ ${formatDateThai(shop.expire_date)})` : ''}`
+      : `เปิดระบบให้เรียบร้อยครับ นี่คือข้อมูลสำหรับเข้าใช้งานระบบ TimeTrack 🎉\nร้าน: ${shop.shop_name}`;
+
+    const text = `${headerText}\n\n🔗 ลิงก์เข้าใช้งานระบบ (ใช้ลิงก์เดียวกันทั้งเจ้าของร้านและพนักงาน):\n${window.location.origin}\n(แนะนำให้เปิดลิงก์ใน Safari หรือ Chrome แล้วกด "เพิ่มไปยังหน้าจอโฮม" เพื่อเก็บเป็นไอคอนแอปครับ)\n\n👨‍💼 สำหรับเจ้าของร้าน:\nเข้าลิงก์ด้านบน -> กดปุ่ม "เจ้าของร้าน" มุมขวาบน แล้วกรอกข้อมูลนี้:\n• ชื่อผู้ใช้งาน: ${shop.admin_name || '-'}\n• รหัสผ่าน: ${shop.admin_pin || '-'}\n\n👷‍♂️ สำหรับพนักงาน (ส่งลิงก์ด้านบนพร้อมรหัสร้านนี้ให้พนักงานสมัคร):\nเข้าลิงก์ด้านบน -> กดปุ่ม "ลงทะเบียนที่นี่" แล้วนำรหัสร้านด้านล่างไปวาง:\n${shop.shop_id}`;
     navigator.clipboard.writeText(text);
     setCopiedId(shop.shop_id);
     setTimeout(() => setCopiedId(''), 2000);
@@ -353,22 +507,35 @@ export default function SuperAdminDashboard({ onBack }) {
   // คำนวณสถิติรวม
   const activeCount = tenants.filter((t) => t.subscription_status === 'active').length;
   const suspendedCount = tenants.filter((t) => t.subscription_status !== 'active').length;
+  const trialCount = tenants.filter((t) => t.plan_type === 'trial').length;
+  const paidCount = tenants.filter((t) => t.plan_type !== 'trial').length;
+  const expiringSoonCount = tenants.filter((t) => {
+    const days = getDaysRemaining(t.expire_date);
+    return days !== null && days <= 3;
+  }).length;
   const totalEmployees = tenants.reduce((sum, t) => sum + (Number(t.employee_count) || 0), 0);
 
-  // กรองรายชื่อร้านค้าตามคำค้นหาและสถานะ
+  // กรองรายชื่อร้านค้าตามคำค้นหา สถานะ และประเภทบัญชี
   const filteredTenants = tenants.filter((shop) => {
     const matchesStatus =
       statusFilter === 'all' ||
       (statusFilter === 'active' && shop.subscription_status === 'active') ||
       (statusFilter === 'suspended' && shop.subscription_status !== 'active');
 
+    const daysLeft = getDaysRemaining(shop.expire_date);
+    const matchesPlan =
+      planFilter === 'all' ||
+      (planFilter === 'trial' && shop.plan_type === 'trial') ||
+      (planFilter === 'paid' && shop.plan_type !== 'trial') ||
+      (planFilter === 'expiring' && daysLeft !== null && daysLeft <= 3);
+
     const q = searchTerm.trim().toLowerCase();
-    if (!q) return matchesStatus;
+    if (!q) return matchesStatus && matchesPlan;
 
     const matchName = (shop.shop_name || '').toLowerCase().includes(q);
     const matchAdmin = (shop.admin_name || '').toLowerCase().includes(q);
     const matchId = (shop.shop_id || '').toLowerCase().includes(q);
-    return matchesStatus && (matchName || matchAdmin || matchId);
+    return matchesStatus && matchesPlan && (matchName || matchAdmin || matchId);
   });
 
   // หน้าจอกรอกรหัสลับ Super Admin
@@ -425,7 +592,7 @@ export default function SuperAdminDashboard({ onBack }) {
             </div>
             <div className="min-w-0">
               <h1 className="font-extrabold text-base sm:text-lg truncate">ระบบจัดการลูกค้า (Super Admin)</h1>
-              <p className="text-xs text-slate-400 truncate">เปิดร้านใหม่ & ควบคุมสิทธิ์การชำระเงิน</p>
+              <p className="text-xs text-slate-400 truncate">เปิดร้านใหม่ & ควบคุมสิทธิ์ทดลองใช้ / ใช้งานจริง</p>
             </div>
           </div>
           <div className="flex items-center space-x-2 shrink-0">
@@ -448,27 +615,54 @@ export default function SuperAdminDashboard({ onBack }) {
       </div>
 
       <div className="max-w-4xl lg:max-w-6xl mx-auto p-4 sm:p-6 space-y-5">
-        {/* แถบสรุปภาพรวม 4 ช่อง */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5">
-          <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-100 shadow-xs">
-            <p className="text-[11px] sm:text-xs text-gray-400 font-medium">ร้าน / สาขาทั้งหมด</p>
+        {/* แจ้งเตือนกรณีที่ยังไม่ได้รัน SQL เพิ่มคอลัมน์ plan_type */}
+        {!planColumnReady && (
+          <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl p-3.5 text-xs flex items-start space-x-2.5">
+            <AlertCircle size={17} className="text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">ยังไม่พบคอลัมน์ plan_type ในตาราง shops</p>
+              <p className="text-amber-800 mt-0.5">
+                กรุณารันคำสั่ง SQL เพิ่มคอลัมน์ <code className="bg-amber-100 px-1 rounded font-mono">plan_type</code> ใน Supabase แล้วกดรีเฟรช เพื่อเปิดใช้งานการแยกประเภททดลองใช้ / ใช้งานจริง
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* แถบสรุปภาพรวม 6 ช่อง */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 sm:gap-3">
+          <div className="bg-white p-3.5 rounded-2xl border border-gray-100 shadow-xs">
+            <p className="text-[11px] text-gray-400 font-medium">ร้าน / สาขาทั้งหมด</p>
             <p className="text-xl sm:text-2xl font-black text-gray-800 font-mono mt-0.5">{tenants.length}</p>
           </div>
-          <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-emerald-100 shadow-xs">
-            <p className="text-[11px] sm:text-xs text-emerald-700 font-medium">ใช้งานปกติ</p>
-            <p className="text-xl sm:text-2xl font-black text-[#15803d] font-mono mt-0.5">{activeCount}</p>
+          <div className="bg-white p-3.5 rounded-2xl border border-violet-200 shadow-xs">
+            <p className="text-[11px] text-violet-700 font-medium flex items-center space-x-1">
+              <Sparkles size={12} />
+              <span>ทดลองใช้</span>
+            </p>
+            <p className="text-xl sm:text-2xl font-black text-violet-700 font-mono mt-0.5">{trialCount}</p>
           </div>
-          <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-red-100 shadow-xs">
-            <p className="text-[11px] sm:text-xs text-red-600 font-medium">ระงับการใช้งาน</p>
+          <div className="bg-white p-3.5 rounded-2xl border border-emerald-200 shadow-xs">
+            <p className="text-[11px] text-emerald-700 font-medium flex items-center space-x-1">
+              <Crown size={12} />
+              <span>ใช้งานจริง</span>
+            </p>
+            <p className="text-xl sm:text-2xl font-black text-[#15803d] font-mono mt-0.5">{paidCount}</p>
+          </div>
+          <div className="bg-white p-3.5 rounded-2xl border border-emerald-100 shadow-xs">
+            <p className="text-[11px] text-emerald-600 font-medium">ใช้งานปกติ</p>
+            <p className="text-xl sm:text-2xl font-black text-emerald-700 font-mono mt-0.5">{activeCount}</p>
+          </div>
+          <div className="bg-white p-3.5 rounded-2xl border border-red-100 shadow-xs">
+            <p className="text-[11px] text-red-600 font-medium">ระงับการใช้งาน</p>
             <p className="text-xl sm:text-2xl font-black text-red-600 font-mono mt-0.5">{suspendedCount}</p>
           </div>
-          <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-blue-100 shadow-xs">
-            <p className="text-[11px] sm:text-xs text-blue-700 font-medium">พนักงานรวมทุกร้าน</p>
+          <div className="bg-white p-3.5 rounded-2xl border border-blue-100 shadow-xs">
+            <p className="text-[11px] text-blue-700 font-medium">พนักงานรวมทุกร้าน</p>
             <p className="text-xl sm:text-2xl font-black text-blue-700 font-mono mt-0.5">{totalEmployees}</p>
           </div>
         </div>
 
-        {/* ปุ่มเปิด-ปิดฟอร์มสร้างลูกค้าใหม่ (ลดความรกของหน้าจอ) */}
+        {/* ปุ่มเปิด-ปิดฟอร์มสร้างลูกค้าใหม่ */}
         <div className="bg-white rounded-3xl shadow-xs border border-gray-100 overflow-hidden">
           <button
             type="button"
@@ -484,7 +678,7 @@ export default function SuperAdminDashboard({ onBack }) {
                   เปิดร้านลูกค้าใหม่ (สร้างร้าน + แอดมินพร้อมกัน)
                 </h2>
                 <p className="text-[11px] sm:text-xs text-gray-400 truncate">
-                  กดเพื่อกรอกข้อมูลเปิดบัญชีให้ลูกค้าใหม่ทันที
+                  เลือกเปิดเป็นบัญชี "ทดลองใช้" หรือ "ใช้งานจริง" ได้ทันที
                 </p>
               </div>
             </div>
@@ -497,8 +691,58 @@ export default function SuperAdminDashboard({ onBack }) {
           {showCreateForm && (
             <form
               onSubmit={handleCreateTenant}
-              className="p-4 sm:p-6 pt-2 border-t border-gray-100 grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs sm:text-sm"
+              className="p-4 sm:p-6 pt-3 border-t border-gray-100 grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs sm:text-sm"
             >
+              {/* เลือกประเภทบัญชี: ทดลองใช้ vs ใช้งานจริง */}
+              <div className="sm:col-span-2">
+                <label className="font-bold text-gray-700 block mb-1.5">ประเภทบัญชีลูกค้า *</label>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchNewTenantPlan('trial')}
+                    className={`p-3 rounded-2xl border-2 text-left transition cursor-pointer flex items-center space-x-2.5 ${
+                      newTenant.plan_type === 'trial'
+                        ? 'border-violet-500 bg-violet-50 text-violet-900'
+                        : 'border-gray-200 bg-gray-50 text-gray-500 hover:bg-gray-100'
+                    }`}
+                  >
+                    <div
+                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                        newTenant.plan_type === 'trial' ? 'bg-violet-200 text-violet-800' : 'bg-gray-200 text-gray-500'
+                      }`}
+                    >
+                      <Sparkles size={18} />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-extrabold text-xs sm:text-sm">ทดลองใช้ (Trial)</p>
+                      <p className="text-[11px] opacity-80 truncate">ตั้งค่าเริ่มต้น 7 วัน</p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchNewTenantPlan('paid')}
+                    className={`p-3 rounded-2xl border-2 text-left transition cursor-pointer flex items-center space-x-2.5 ${
+                      newTenant.plan_type === 'paid'
+                        ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                        : 'border-gray-200 bg-gray-50 text-gray-500 hover:bg-gray-100'
+                    }`}
+                  >
+                    <div
+                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                        newTenant.plan_type === 'paid' ? 'bg-emerald-200 text-[#15803d]' : 'bg-gray-200 text-gray-500'
+                      }`}
+                    >
+                      <Crown size={18} />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-extrabold text-xs sm:text-sm">ใช้งานจริง (Paid)</p>
+                      <p className="text-[11px] opacity-80 truncate">ลูกค้าชำระเงินแล้ว</p>
+                    </div>
+                  </button>
+                </div>
+              </div>
+
               <div>
                 <label className="font-bold text-gray-700 block mb-1">ชื่อร้านลูกค้า *</label>
                 <input
@@ -536,7 +780,64 @@ export default function SuperAdminDashboard({ onBack }) {
               </div>
 
               <div>
-                <label className="font-bold text-gray-700 block mb-1">วันหมดอายุรอบบิล (เว้นว่างได้)</label>
+                <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
+                  <label className="font-bold text-gray-700">
+                    {newTenant.plan_type === 'trial' ? 'วันหมดอายุทดลองใช้' : 'วันหมดอายุรอบบิล (เว้นว่างได้)'}
+                  </label>
+                  <div className="flex items-center space-x-1">
+                    {newTenant.plan_type === 'trial' ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setNewTenant({ ...newTenant, expire_date: getLocalDateStr(7) })}
+                          className="text-[10px] px-2 py-0.5 bg-violet-100 hover:bg-violet-200 text-violet-800 rounded-md font-bold cursor-pointer"
+                        >
+                          +7 วัน
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewTenant({ ...newTenant, expire_date: getLocalDateStr(14) })}
+                          className="text-[10px] px-2 py-0.5 bg-violet-100 hover:bg-violet-200 text-violet-800 rounded-md font-bold cursor-pointer"
+                        >
+                          +14 วัน
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewTenant({ ...newTenant, expire_date: getLocalDateStr(30) })}
+                          className="text-[10px] px-2 py-0.5 bg-violet-100 hover:bg-violet-200 text-violet-800 rounded-md font-bold cursor-pointer"
+                        >
+                          +30 วัน
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setNewTenant({ ...newTenant, expire_date: getLocalDateStr(30) })}
+                          className="text-[10px] px-2 py-0.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 rounded-md font-bold cursor-pointer"
+                        >
+                          +30 วัน
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewTenant({ ...newTenant, expire_date: getLocalDateStr(365) })}
+                          className="text-[10px] px-2 py-0.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 rounded-md font-bold cursor-pointer"
+                        >
+                          +1 ปี
+                        </button>
+                        {newTenant.expire_date && (
+                          <button
+                            type="button"
+                            onClick={() => setNewTenant({ ...newTenant, expire_date: '' })}
+                            className="text-[10px] px-2 py-0.5 bg-gray-100 hover:bg-gray-200 text-gray-600 rounded-md font-bold cursor-pointer"
+                          >
+                            ไม่กำหนด
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
                 <input
                   type="date"
                   value={newTenant.expire_date}
@@ -556,64 +857,126 @@ export default function SuperAdminDashboard({ onBack }) {
                 <button
                   type="submit"
                   disabled={creating}
-                  className="flex-1 py-3 bg-[#15803d] hover:bg-emerald-800 disabled:bg-gray-400 text-white font-bold rounded-2xl shadow-md transition cursor-pointer"
+                  className={`flex-1 py-3 text-white font-bold rounded-2xl shadow-md transition cursor-pointer disabled:bg-gray-400 ${
+                    newTenant.plan_type === 'trial'
+                      ? 'bg-violet-700 hover:bg-violet-800'
+                      : 'bg-[#15803d] hover:bg-emerald-800'
+                  }`}
                 >
-                  {creating ? 'กำลังสร้างร้านและบัญชี...' : '+ ยืนยันสร้างร้านลูกค้าใหม่'}
+                  {creating
+                    ? 'กำลังสร้างร้านและบัญชี...'
+                    : newTenant.plan_type === 'trial'
+                    ? '+ ยืนยันเปิดร้าน (ทดลองใช้)'
+                    : '+ ยืนยันเปิดร้าน (ใช้งานจริง)'}
                 </button>
               </div>
             </form>
           )}
         </div>
 
-        {/* แถบค้นหา & ตัวกรองสถานะ */}
-        <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-100 shadow-xs flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-          <div className="relative flex-1 min-w-0">
-            <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400" />
-            <input
-              type="text"
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="ค้นหาชื่อร้าน, ชื่อแอดมิน หรือรหัสร้าน..."
-              className="w-full pl-9 pr-8 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs sm:text-sm focus:bg-white focus:outline-none focus:border-emerald-600 box-border"
-            />
-            {searchTerm && (
+        {/* แถบค้นหา & ตัวกรองสถานะ + ประเภทบัญชี */}
+        <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-100 shadow-xs space-y-3">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+            <div className="relative flex-1 min-w-0">
+              <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400" />
+              <input
+                type="text"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="ค้นหาชื่อร้าน, ชื่อแอดมิน หรือรหัสร้าน..."
+                className="w-full pl-9 pr-8 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs sm:text-sm focus:bg-white focus:outline-none focus:border-emerald-600 box-border"
+              />
+              {searchTerm && (
+                <button
+                  type="button"
+                  onClick={() => setSearchTerm('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                >
+                  <X size={15} />
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-3 gap-1 bg-gray-100 p-1 rounded-xl shrink-0 text-center">
               <button
                 type="button"
-                onClick={() => setSearchTerm('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                onClick={() => setStatusFilter('all')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                  statusFilter === 'all' ? 'bg-white text-gray-800 shadow-xs' : 'text-gray-500'
+                }`}
               >
-                <X size={15} />
+                ทั้งหมด ({tenants.length})
               </button>
-            )}
+              <button
+                type="button"
+                onClick={() => setStatusFilter('active')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                  statusFilter === 'active' ? 'bg-white text-[#15803d] shadow-xs' : 'text-gray-500'
+                }`}
+              >
+                ปกติ ({activeCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('suspended')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                  statusFilter === 'suspended' ? 'bg-white text-red-600 shadow-xs' : 'text-gray-500'
+                }`}
+              >
+                ระงับ ({suspendedCount})
+              </button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-1 bg-gray-100 p-1 rounded-xl shrink-0 text-center">
+          {/* ตัวกรองประเภทลูกค้า: ทั้งหมด / ทดลองใช้ / ใช้งานจริง / ใกล้หมดอายุ */}
+          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-gray-100">
+            <span className="text-[11px] font-bold text-gray-400 mr-1">ประเภท:</span>
             <button
               type="button"
-              onClick={() => setStatusFilter('all')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                statusFilter === 'all' ? 'bg-white text-gray-800 shadow-xs' : 'text-gray-500'
+              onClick={() => setPlanFilter('all')}
+              className={`px-3 py-1 rounded-full text-[11px] font-bold transition cursor-pointer border ${
+                planFilter === 'all'
+                  ? 'bg-slate-800 text-white border-slate-800'
+                  : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-50'
               }`}
             >
-              ทั้งหมด ({tenants.length})
+              ทุกประเภท ({tenants.length})
             </button>
             <button
               type="button"
-              onClick={() => setStatusFilter('active')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                statusFilter === 'active' ? 'bg-white text-[#15803d] shadow-xs' : 'text-gray-500'
+              onClick={() => setPlanFilter('trial')}
+              className={`px-3 py-1 rounded-full text-[11px] font-bold transition cursor-pointer border flex items-center space-x-1 ${
+                planFilter === 'trial'
+                  ? 'bg-violet-600 text-white border-violet-600'
+                  : 'bg-violet-50 text-violet-700 border-violet-200 hover:bg-violet-100'
               }`}
             >
-              ปกติ ({activeCount})
+              <Sparkles size={11} />
+              <span>ทดลองใช้ ({trialCount})</span>
             </button>
             <button
               type="button"
-              onClick={() => setStatusFilter('suspended')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                statusFilter === 'suspended' ? 'bg-white text-red-600 shadow-xs' : 'text-gray-500'
+              onClick={() => setPlanFilter('paid')}
+              className={`px-3 py-1 rounded-full text-[11px] font-bold transition cursor-pointer border flex items-center space-x-1 ${
+                planFilter === 'paid'
+                  ? 'bg-[#15803d] text-white border-[#15803d]'
+                  : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
               }`}
             >
-              ระงับ ({suspendedCount})
+              <Crown size={11} />
+              <span>ใช้งานจริง ({paidCount})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setPlanFilter('expiring')}
+              className={`px-3 py-1 rounded-full text-[11px] font-bold transition cursor-pointer border flex items-center space-x-1 ${
+                planFilter === 'expiring'
+                  ? 'bg-amber-600 text-white border-amber-600'
+                  : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+              }`}
+            >
+              <AlertCircle size={11} />
+              <span>ใกล้หมด/หมดอายุ ({expiringSoonCount})</span>
             </button>
           </div>
         </div>
@@ -634,21 +997,35 @@ export default function SuperAdminDashboard({ onBack }) {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
               {filteredTenants.map((shop) => {
                 const isActive = shop.subscription_status === 'active';
+                const isTrial = shop.plan_type === 'trial';
                 const isDeletingThis = deletingShopId === shop.shop_id;
+                const daysLeft = getDaysRemaining(shop.expire_date);
+                const isExpired = daysLeft !== null && daysLeft < 0;
+                const isDueToday = daysLeft === 0;
+                const isExpiringSoon = daysLeft !== null && daysLeft > 0 && daysLeft <= 3;
+
                 return (
                   <div
                     key={shop.shop_id}
                     className={`bg-white p-4 sm:p-5 rounded-3xl border shadow-xs flex flex-col justify-between gap-3.5 transition ${
-                      isActive ? 'border-gray-100 hover:border-emerald-200' : 'border-red-200 bg-red-50/30'
+                      !isActive
+                        ? 'border-red-200 bg-red-50/30'
+                        : isTrial
+                        ? 'border-violet-200 hover:border-violet-300'
+                        : 'border-gray-100 hover:border-emerald-200'
                     }`}
                   >
                     <div className="space-y-2">
-                      {/* ชื่อร้าน & ป้ายสถานะ */}
+                      {/* ชื่อร้าน & ป้ายประเภท / สถานะ */}
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center space-x-2 min-w-0">
                           <div
                             className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                              isActive ? 'bg-emerald-50 text-[#15803d]' : 'bg-red-100 text-red-600'
+                              !isActive
+                                ? 'bg-red-100 text-red-600'
+                                : isTrial
+                                ? 'bg-violet-100 text-violet-700'
+                                : 'bg-emerald-50 text-[#15803d]'
                             }`}
                           >
                             <Store size={18} />
@@ -674,16 +1051,31 @@ export default function SuperAdminDashboard({ onBack }) {
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
+                        <div className="flex flex-wrap items-center justify-end gap-1 shrink-0 max-w-[55%]">
+                          {isTrial ? (
+                            <span className="text-[10px] px-2.5 py-0.5 rounded-full font-bold bg-violet-100 text-violet-800 border border-violet-200 inline-flex items-center space-x-1">
+                              <Sparkles size={10} />
+                              <span>ทดลองใช้</span>
+                            </span>
+                          ) : (
+                            <span className="text-[10px] px-2.5 py-0.5 rounded-full font-bold bg-[#15803d] text-white inline-flex items-center space-x-1">
+                              <Crown size={10} />
+                              <span>ใช้งานจริง</span>
+                            </span>
+                          )}
+
                           <span
-                            className={`text-[10px] px-2.5 py-0.5 rounded-full font-bold ${
-                              isActive ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-700'
+                            className={`text-[10px] px-2.5 py-0.5 rounded-full font-bold border ${
+                              isActive
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-red-100 text-red-700 border-red-200'
                             }`}
                           >
-                            {isActive ? 'ใช้งานปกติ' : 'ระงับการใช้งาน'}
+                            {isActive ? 'ใช้งานปกติ' : 'ระงับ'}
                           </span>
+
                           {!shop.admin_name && (
-                            <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                            <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-slate-100 text-slate-600 border border-slate-200">
                               สาขาย่อย
                             </span>
                           )}
@@ -716,10 +1108,29 @@ export default function SuperAdminDashboard({ onBack }) {
                             <span>พนักงาน {shop.employee_count} คน</span>
                           </span>
                           {shop.expire_date ? (
-                            <span className="flex items-center space-x-1 text-amber-700 font-bold">
-                              <Calendar size={13} />
-                              <span>หมดอายุ: {shop.expire_date}</span>
-                            </span>
+                            <div className="flex flex-wrap items-center justify-end gap-1.5">
+                              <span className="flex items-center space-x-1 text-gray-700 font-bold">
+                                <Calendar size={12} className="text-gray-400" />
+                                <span>{formatDateThai(shop.expire_date)}</span>
+                              </span>
+                              {isExpired ? (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-red-100 text-red-700">
+                                  หมดอายุแล้ว {Math.abs(daysLeft)} วัน
+                                </span>
+                              ) : isDueToday ? (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-red-600 text-white animate-pulse">
+                                  หมดอายุวันนี้
+                                </span>
+                              ) : isExpiringSoon ? (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                                  เหลือ {daysLeft} วัน
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-gray-200/70 text-gray-600">
+                                  เหลือ {daysLeft} วัน
+                                </span>
+                              )}
+                            </div>
                           ) : (
                             <span className="text-gray-400">ไม่กำหนดวันหมดอายุ</span>
                           )}
@@ -727,8 +1138,20 @@ export default function SuperAdminDashboard({ onBack }) {
                       </div>
                     </div>
 
-                    {/* ปุ่มคัดลอกข้อมูลส่งลูกค้า (เด่นชัด กดง่าย) */}
+                    {/* ปุ่มอัปเกรด (แสดงเฉพาะร้านทดลองใช้) + ปุ่มคัดลอกข้อมูล */}
                     <div className="space-y-2 pt-1">
+                      {isTrial && (
+                        <button
+                          type="button"
+                          onClick={() => openUpgradeModal(shop)}
+                          className="w-full py-2.5 px-3 bg-[#15803d] hover:bg-emerald-800 text-white rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 shadow-sm transition cursor-pointer"
+                        >
+                          <Crown size={14} />
+                          <span>อัปเกรดเป็นใช้งานจริง</span>
+                          <ArrowUpRight size={14} />
+                        </button>
+                      )}
+
                       <button
                         onClick={() => handleCopyInvite(shop)}
                         className={`w-full py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer border ${
@@ -798,6 +1221,106 @@ export default function SuperAdminDashboard({ onBack }) {
         </div>
       </div>
 
+      {/* Modal อัปเกรดจากทดลองใช้ -> ใช้งานจริง */}
+      {upgradeModalShop && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
+          <div className="bg-white rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 max-w-md w-full space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b pb-3">
+              <h3 className="font-extrabold text-gray-800 text-base flex items-center space-x-2">
+                <Crown size={18} className="text-[#15803d] shrink-0" />
+                <span>อัปเกรดเป็นใช้งานจริง</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setUpgradeModalShop(null)}
+                className="w-8 h-8 bg-gray-100 hover:bg-gray-200 rounded-full flex items-center justify-center text-gray-500 cursor-pointer shrink-0"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 text-xs text-emerald-900 space-y-0.5">
+              <p>ร้านค้า: <strong>{upgradeModalShop.shop_name}</strong></p>
+              <p className="text-emerald-700">ระบบจะเปลี่ยนประเภทเป็น "ใช้งานจริง" และเปิดสถานะใช้งานปกติให้อัตโนมัติ</p>
+            </div>
+
+            <form onSubmit={handleConfirmUpgrade} className="space-y-4 text-xs sm:text-sm">
+              <div>
+                <label className="font-bold text-gray-700 block mb-1.5">เลือกรอบบิลใหม่</label>
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectUpgradeMode('monthly')}
+                    className={`py-2.5 px-2 rounded-xl border font-bold text-xs cursor-pointer transition ${
+                      upgradePlanMode === 'monthly'
+                        ? 'bg-[#15803d] text-white border-[#15803d]'
+                        : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    รายเดือน (+30 วัน)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectUpgradeMode('yearly')}
+                    className={`py-2.5 px-2 rounded-xl border font-bold text-xs cursor-pointer transition ${
+                      upgradePlanMode === 'yearly'
+                        ? 'bg-[#15803d] text-white border-[#15803d]'
+                        : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    รายปี (+1 ปี)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectUpgradeMode('lifetime')}
+                    className={`py-2.5 px-2 rounded-xl border font-bold text-xs cursor-pointer transition ${
+                      upgradePlanMode === 'lifetime'
+                        ? 'bg-[#15803d] text-white border-[#15803d]'
+                        : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    ไม่กำหนดวัน
+                  </button>
+                </div>
+              </div>
+
+              {upgradePlanMode !== 'lifetime' && (
+                <div>
+                  <label className="font-bold text-gray-700 block mb-1">วันหมดอายุรอบบิลใหม่ (ปรับเองได้)</label>
+                  <input
+                    type="date"
+                    value={upgradeExpireDate}
+                    onChange={(e) => {
+                      setUpgradePlanMode('custom');
+                      setUpgradeExpireDate(e.target.value);
+                    }}
+                    className="w-full min-w-0 max-w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 box-border appearance-none font-semibold"
+                    required
+                  />
+                </div>
+              )}
+
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setUpgradeModalShop(null)}
+                  className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-2xl transition cursor-pointer"
+                >
+                  ยกเลิก
+                </button>
+                <button
+                  type="submit"
+                  disabled={upgrading}
+                  className="flex-1 py-3 bg-[#15803d] hover:bg-emerald-800 disabled:bg-gray-400 text-white font-bold rounded-2xl shadow-md transition cursor-pointer"
+                >
+                  {upgrading ? 'กำลังอัปเกรด...' : 'ยืนยันอัปเกรด'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Modal เพิ่มสาขาใหม่ให้ลูกค้าเดิม */}
       {branchModalShop && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
@@ -817,6 +1340,10 @@ export default function SuperAdminDashboard({ onBack }) {
 
             <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 text-xs text-emerald-800 space-y-1">
               <p>ร้านต้นทาง: <strong>{branchModalShop.shop_name}</strong></p>
+              <p>
+                ประเภทบัญชีที่ผูกให้:{' '}
+                <strong>{branchModalShop.plan_type === 'trial' ? 'ทดลองใช้' : 'ใช้งานจริง'}</strong>
+              </p>
               <p>ระบบจะผูกสาขาใหม่เข้ากับบัญชีเจ้าของร้านเดิมโดยอัตโนมัติ ลูกค้าสามารถล็อกอินด้วยรหัสผ่านเดิมแล้วกดเลือกสาขาได้ทันที</p>
             </div>
 
@@ -900,17 +1427,70 @@ export default function SuperAdminDashboard({ onBack }) {
               )}
 
               <div>
-                <div className="flex items-center justify-between mb-1">
+                <label className="font-bold text-gray-700 block mb-1">ประเภทบัญชี</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditForm({ ...editForm, plan_type: 'trial' })}
+                    className={`py-2.5 px-3 rounded-xl border font-bold text-xs flex items-center justify-center space-x-1.5 cursor-pointer transition ${
+                      editForm.plan_type === 'trial'
+                        ? 'bg-violet-600 text-white border-violet-600'
+                        : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    <Sparkles size={13} />
+                    <span>ทดลองใช้</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditForm({ ...editForm, plan_type: 'paid' })}
+                    className={`py-2.5 px-3 rounded-xl border font-bold text-xs flex items-center justify-center space-x-1.5 cursor-pointer transition ${
+                      editForm.plan_type === 'paid'
+                        ? 'bg-[#15803d] text-white border-[#15803d]'
+                        : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    <Crown size={13} />
+                    <span>ใช้งานจริง</span>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
                   <label className="font-bold text-gray-700">วันหมดอายุรอบบิล</label>
-                  {editForm.expire_date && (
+                  <div className="flex items-center space-x-1">
                     <button
                       type="button"
-                      onClick={() => setEditForm({ ...editForm, expire_date: '' })}
-                      className="text-[11px] text-red-500 hover:underline cursor-pointer"
+                      onClick={() => setEditForm({ ...editForm, expire_date: getLocalDateStr(7) })}
+                      className="text-[10px] px-2 py-0.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-md font-bold cursor-pointer"
                     >
-                      ล้างวันที่
+                      +7 วัน
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      onClick={() => setEditForm({ ...editForm, expire_date: getLocalDateStr(30) })}
+                      className="text-[10px] px-2 py-0.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-md font-bold cursor-pointer"
+                    >
+                      +30 วัน
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditForm({ ...editForm, expire_date: getLocalDateStr(365) })}
+                      className="text-[10px] px-2 py-0.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-md font-bold cursor-pointer"
+                    >
+                      +1 ปี
+                    </button>
+                    {editForm.expire_date && (
+                      <button
+                        type="button"
+                        onClick={() => setEditForm({ ...editForm, expire_date: '' })}
+                        className="text-[11px] text-red-500 hover:underline cursor-pointer ml-1"
+                      >
+                        ล้าง
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <input
                   type="date"
