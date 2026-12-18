@@ -1,101 +1,101 @@
-table_name,column_name,data_type
-advances,id,uuid
-advances,user_id,uuid
-advances,amount,numeric
-advances,reason,text
-advances,status,character varying
-advances,created_at,timestamp with time zone
-advances,shop_id,uuid
-advances,updated_at,timestamp with time zone
-employee_schedules,id,uuid
-employee_schedules,shop_id,uuid
-employee_schedules,employee_id,uuid
-employee_schedules,work_date,date
-employee_schedules,shift_id,uuid
-employee_schedules,shift_name,character varying
-employee_schedules,start_time,character varying
-employee_schedules,end_time,character varying
-employee_schedules,is_off_day,boolean
-employee_schedules,note,text
-employee_schedules,updated_at,timestamp with time zone
-geography_columns,f_table_catalog,name
-geography_columns,f_table_schema,name
-geography_columns,f_table_name,name
-geography_columns,f_geography_column,name
-geography_columns,coord_dimension,integer
-geography_columns,srid,integer
-geography_columns,type,text
-geometry_columns,f_table_catalog,character varying
-geometry_columns,f_table_schema,name
-geometry_columns,f_table_name,name
-geometry_columns,f_geometry_column,name
-geometry_columns,coord_dimension,integer
-geometry_columns,srid,integer
-geometry_columns,type,character varying
-leaves,id,uuid
-leaves,user_id,uuid
-leaves,leave_type,character varying
-leaves,start_date,date
-leaves,end_date,date
-leaves,reason,text
-leaves,status,character varying
-leaves,created_at,timestamp with time zone
-leaves,shop_id,uuid
-leaves,updated_at,timestamp with time zone
-payrolls,id,uuid
-payrolls,user_id,uuid
-payrolls,shop_id,uuid
-payrolls,month,text
-payrolls,period,text
-payrolls,gross_amount,numeric
-payrolls,bonus,numeric
-payrolls,deduction,numeric
-payrolls,late_penalty,numeric
-payrolls,advance_deduction,numeric
-payrolls,net_amount,numeric
-payrolls,transfer_slip_url,text
-payrolls,status,text
-payrolls,created_at,timestamp with time zone
-shift_transfers,id,uuid
-shift_transfers,shop_id,uuid
-shift_transfers,requester_id,uuid
-shift_transfers,target_employee_id,uuid
-shift_transfers,transfer_type,character varying
-shift_transfers,source_date,date
-shift_transfers,target_date,date
-shift_transfers,status,character varying
-shift_transfers,created_by_role,character varying
-shift_transfers,reason,text
-shift_transfers,created_at,timestamp with time zone
-shop_shifts,id,uuid
-shop_shifts,shop_id,uuid
-shop_shifts,shift_name,character varying
-shop_shifts,start_time,character varying
-shop_shifts,end_time,character varying
-shop_shifts,color_code,character varying
-shop_shifts,created_at,timestamp with time zone
-shops,id,uuid
-shops,shop_name,character varying
-shops,latitude,double precision
-shops,longitude,double precision
-shops,radius_meters,integer
-shops,created_at,timestamp with time zone
-shops,default_work_start,character varying
-shops,default_work_end,character varying
-shops,default_off_day,character varying
-shops,subscription_status,text
-shops,expire_date,date
-shops,owner_id,uuid
-shops,default_flexible_shift,boolean
-shops,require_checkin_photo,boolean
-spatial_ref_sys,srid,integer
-spatial_ref_sys,auth_name,character varying
-spatial_ref_sys,auth_srid,integer
-spatial_ref_sys,srtext,character varying
-spatial_ref_sys,proj4text,character varying
-time_entries,id,uuid
-time_entries,user_id,uuid
-time_entries,clock_in,timestamp with time zone
-time_entries,clock_out,timestamp with time zone
-time_entries,lat_in,double precision
-time_entries,lng_in,double precision
+table_name,column_name,data_type,is_nullable,column_default
+advances,id,uuid,NO,gen_random_uuid()
+advances,user_id,uuid,YES,null
+advances,amount,numeric,NO,null
+advances,reason,text,YES,null
+advances,status,character varying,YES,'pending'::character varying
+advances,created_at,timestamp with time zone,YES,now()
+advances,shop_id,uuid,YES,null
+advances,updated_at,timestamp with time zone,YES,now()
+employee_schedules,id,uuid,NO,gen_random_uuid()
+employee_schedules,shop_id,uuid,NO,null
+employee_schedules,employee_id,uuid,NO,null
+employee_schedules,work_date,date,NO,null
+employee_schedules,shift_id,uuid,YES,null
+employee_schedules,shift_name,character varying,NO,null
+employee_schedules,start_time,character varying,YES,null
+employee_schedules,end_time,character varying,YES,null
+employee_schedules,is_off_day,boolean,YES,false
+employee_schedules,note,text,YES,null
+employee_schedules,updated_at,timestamp with time zone,YES,now()
+leaves,id,uuid,NO,gen_random_uuid()
+leaves,user_id,uuid,YES,null
+leaves,leave_type,character varying,NO,null
+leaves,start_date,date,NO,null
+leaves,end_date,date,NO,null
+leaves,reason,text,YES,null
+leaves,status,character varying,YES,'pending'::character varying
+leaves,created_at,timestamp with time zone,YES,now()
+leaves,shop_id,uuid,YES,null
+leaves,updated_at,timestamp with time zone,YES,now()
+payrolls,id,uuid,NO,gen_random_uuid()
+payrolls,user_id,uuid,YES,null
+payrolls,shop_id,uuid,YES,null
+payrolls,month,text,NO,null
+payrolls,period,text,YES,'full'::text
+payrolls,gross_amount,numeric,YES,0
+payrolls,bonus,numeric,YES,0
+payrolls,deduction,numeric,YES,0
+payrolls,late_penalty,numeric,YES,0
+payrolls,advance_deduction,numeric,YES,0
+payrolls,net_amount,numeric,YES,0
+payrolls,transfer_slip_url,text,YES,null
+payrolls,status,text,YES,'paid'::text
+payrolls,created_at,timestamp with time zone,NO,"timezone('utc'::text, now())"
+shift_transfers,id,uuid,NO,gen_random_uuid()
+shift_transfers,shop_id,uuid,NO,null
+shift_transfers,requester_id,uuid,NO,null
+shift_transfers,target_employee_id,uuid,NO,null
+shift_transfers,transfer_type,character varying,NO,null
+shift_transfers,source_date,date,NO,null
+shift_transfers,target_date,date,YES,null
+shift_transfers,status,character varying,YES,'pending'::character varying
+shift_transfers,created_by_role,character varying,YES,'employee'::character varying
+shift_transfers,reason,text,YES,null
+shift_transfers,created_at,timestamp with time zone,YES,now()
+shop_shifts,id,uuid,NO,gen_random_uuid()
+shop_shifts,shop_id,uuid,NO,null
+shop_shifts,shift_name,character varying,NO,null
+shop_shifts,start_time,character varying,NO,null
+shop_shifts,end_time,character varying,NO,null
+shop_shifts,color_code,character varying,YES,'emerald'::character varying
+shop_shifts,created_at,timestamp with time zone,YES,now()
+shops,id,uuid,NO,gen_random_uuid()
+shops,shop_name,character varying,NO,null
+shops,latitude,double precision,NO,null
+shops,longitude,double precision,NO,null
+shops,radius_meters,integer,YES,50
+shops,created_at,timestamp with time zone,YES,now()
+shops,default_work_start,character varying,YES,null
+shops,default_work_end,character varying,YES,null
+shops,default_off_day,character varying,YES,null
+shops,subscription_status,text,YES,'active'::text
+shops,expire_date,date,YES,null
+shops,owner_id,uuid,YES,null
+shops,default_flexible_shift,boolean,YES,false
+shops,require_checkin_photo,boolean,YES,false
+shops,plan_type,text,NO,'trial'::text
+time_entries,id,uuid,NO,gen_random_uuid()
+time_entries,user_id,uuid,YES,null
+time_entries,clock_in,timestamp with time zone,YES,now()
+time_entries,clock_out,timestamp with time zone,YES,null
+time_entries,lat_in,double precision,YES,null
+time_entries,lng_in,double precision,YES,null
+time_entries,is_within_bounds,boolean,YES,true
+time_entries,status,character varying,YES,'on_time'::character varying
+time_entries,created_at,timestamp with time zone,YES,now()
+time_entries,shop_id,uuid,YES,null
+time_entries,check_out,timestamp with time zone,YES,null
+time_entries,check_in_photo,text,YES,null
+time_entries,check_out_photo,text,YES,null
+time_entries,edited_by_admin,boolean,YES,false
+time_entries,admin_note,text,YES,null
+time_entries,updated_at,timestamp with time zone,YES,now()
+users,id,uuid,NO,gen_random_uuid()
+users,shop_id,uuid,YES,null
+users,name,character varying,NO,null
+users,id_card_last4,character varying,YES,''::character varying
+users,pin_code,character varying,NO,null
+users,role,character varying,YES,'employee'::character varying
+users,employment_type,character varying,YES,'daily'::character varying
+users,salary_rate,numeric,NO,null
