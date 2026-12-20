@@ -177,7 +177,14 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
       );
 
       const combined = empList.map((emp) => {
-        const entry = timeEntries.find((e) => e.user_id === emp.id);
+        const empEntries = timeEntries
+          .filter((e) => e.user_id === emp.id)
+          .sort(
+            (a, b) =>
+              new Date(b.created_at || b.clock_in || 0) -
+              new Date(a.created_at || a.clock_in || 0)
+          );
+        const entry = empEntries.find((e) => e.clock_out) || empEntries[0];
         const approvedLeave = leaveEntries.find((l) => l.user_id === emp.id);
         const customSched = daySchedules.find((s) => s.employee_id === emp.id);
 

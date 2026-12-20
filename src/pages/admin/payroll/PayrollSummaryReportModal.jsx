@@ -1,7 +1,33 @@
 import React, { useState, useEffect } from 'react';
-import { X, FileSpreadsheet, Download, Calendar } from 'lucide-react';
+import {
+  X, FileSpreadsheet, Download, Calendar, CreditCard, Banknote, Clock,
+  Layers, AlertTriangle
+} from 'lucide-react';
 import { supabase } from '../../../services/supabaseClient';
-import { exportPayrollTableImage } from './payrollHelpers';
+import {
+  exportPayrollTableImage,
+  getPeriodDateStrings,
+  getPeriodLabel,
+  formatThaiDate
+} from './payrollHelpers';
+
+// แปลงรายการรอบจ่ายที่ทับซ้อนเป็นข้อความสั้นสำหรับรูปตาราง PNG
+const formatOverlapShort = (cov, isCovered, isPartial) => {
+  if (!cov || (!isCovered && !isPartial)) return '-';
+  const recs = cov.overlapRecords || [];
+  if (recs.length === 0) return '-';
+  if (recs.length === 1) {
+    const r = recs[0];
+    const shortLabel = r.periodLabel.replace(/\s*\(.*?\)\s*/g, '').trim() || r.periodLabel;
+    const methodTag = r.paymentMethod === 'cash' ? 'สด' : 'โอน';
+    return isPartial
+      ? `${cov.coveredDays}/${cov.totalTargetDays}วัน ${shortLabel}`
+      : `${shortLabel} (${methodTag})`;
+  }
+  return isPartial
+    ? `${cov.coveredDays}/${cov.totalTargetDays}วัน (${recs.length} รอบ)`
+    : `รวม ${recs.length} รอบ`;
+};
 
 export default function PayrollSummaryReportModal({
   isOpen,
@@ -10,7 +36,8 @@ export default function PayrollSummaryReportModal({
   selectedMonth,
   currentPeriodLabel,
   employees,
-  paidRecords
+  paidRecords,
+  payrollCoverageByEmp = {}
 }) {
   const [reportTab, setReportTab] = useState('monthly'); // 'monthly' | 'yearly'
   const [selectedYear, setSelectedYear] = useState(() =>
@@ -31,14 +58,36 @@ export default function PayrollSummaryReportModal({
     const fetchYearlyData = async () => {
       setLoadingYear(true);
       try {
-        const { data, error } = await supabase
+        // ไม่ดึง transfer_slip_url (รูป Base64) เพื่อให้โหลดรายงานทั้งปีได้รวดเร็ว
+        let res = await supabase
           .from('payrolls')
-          .select('*')
+          .select('id, user_id, month, period, net_amount, payment_method, created_at')
           .eq('shop_id', selectedBranch.id)
           .like('month', `${selectedYear}-%`);
 
-        if (!error) {
-          setYearlyPayrolls(data || []);
+        // Fallback กันหน้าขาวกรณีฐานข้อมูลยังไม่มีคอลัมน์ payment_method
+        if (res.error) {
+          const errMsg = String(res.error.message || '').toLowerCase();
+          if (
+            errMsg.includes('payment_method') ||
+            res.error.code === '42703' ||
+            res.error.code === 'PGRST204'
+          ) {
+            res = await supabase
+              .from('payrolls')
+              .select('id, user_id, month, period, net_amount, created_at')
+              .eq('shop_id', selectedBranch.id)
+              .like('month', `${selectedYear}-%`);
+          }
+        }
+
+        if (!res.error) {
+          setYearlyPayrolls(
+            (res.data || []).map((row) => ({
+              ...row,
+              payment_method: row.payment_method === 'cash' ? 'cash' : 'transfer'
+            }))
+          );
         }
       } catch (err) {
         console.error('Error loading yearly payrolls:', err);
@@ -53,38 +102,53 @@ export default function PayrollSummaryReportModal({
   if (!isOpen) return null;
 
   const shortMonths = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+  const fmtMoney = (val) =>
+    Number(val || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-  // เตรียมข้อมูลตารางรายเดือน (ประจำ = รายวัน | พาร์ทไทม์ = รายชั่วโมง)
+  // เตรียมข้อมูลตารางรายเดือน (รองรับสถานะ จ่ายรอบอื่นแล้ว / จ่ายบางส่วน)
   const monthlyRows = employees.map((emp, index) => {
     const paid = paidRecords[emp.id];
+    const cov = payrollCoverageByEmp?.[emp.id] || null;
+    const isCovered = !paid && cov?.status === 'covered';
+    const isPartial = !paid && cov?.status === 'partial';
+    const overlapRecords = cov?.overlapRecords || [];
     const isPartTime = emp.employment_type === 'part_time';
     const workText = isPartTime ? `${emp.hoursWorked} ชม.` : `${emp.daysWorked} วัน`;
-    const gross = paid ? paid.grossAmount : emp.grossSalary;
+    const gross = paid ? Number(paid.grossAmount || 0) : Number(emp.grossSalary || 0);
     const ot = paid ? Number(paid.otAmount || 0) : Number(emp.otAmount || 0);
-    const late = paid ? paid.latePenalty : emp.latePenalty;
-    const adv = paid ? paid.advanceDeduction : emp.advanceDeduction;
-    const net = paid ? paid.finalNet : emp.netSalary;
-    const statusText = paid ? 'โอนแล้ว' : 'รอโอน';
+    const late = paid ? Number(paid.latePenalty || 0) : Number(emp.latePenalty || 0);
+    const adv = paid ? Number(paid.advanceDeduction || 0) : Number(emp.advanceDeduction || 0);
+    const net = paid ? Number(paid.finalNet || 0) : Number(emp.netSalary || 0);
+    const paymentMethod = paid ? (paid.paymentMethod === 'cash' ? 'cash' : 'transfer') : null;
+    const statusText = paid
+      ? paymentMethod === 'cash'
+        ? 'จ่ายเงินสด'
+        : 'โอนแล้ว'
+      : isCovered
+      ? 'จ่ายรอบอื่นแล้ว'
+      : isPartial
+      ? 'จ่ายบางส่วน'
+      : 'ยังไม่จ่าย';
 
     return {
       id: emp.id,
-      cells: [
-        index + 1,
-        emp.name,
-        isPartTime ? 'พาร์ทไทม์' : 'ประจำ',
-        workText,
-        gross.toFixed(2),
-        ot > 0 ? `+${ot.toFixed(2)}` : '0.00',
-        late > 0 ? `-${late.toFixed(2)}` : '0.00',
-        adv > 0 ? `-${adv.toFixed(2)}` : '0.00',
-        statusText,
-        net.toFixed(2)
-      ],
+      index: index + 1,
+      name: emp.name,
+      typeLabel: isPartTime ? 'พาร์ทไทม์' : 'ประจำ',
+      workText,
       gross,
       ot,
       late,
       adv,
-      net
+      net,
+      statusText,
+      isPaid: !!paid,
+      isCovered,
+      isPartial,
+      cov,
+      overlapRecords,
+      overlapShortText: formatOverlapShort(cov, isCovered, isPartial),
+      paymentMethod
     };
   });
 
@@ -93,6 +157,19 @@ export default function PayrollSummaryReportModal({
   const sumMonthlyLate = monthlyRows.reduce((s, r) => s + r.late, 0);
   const sumMonthlyAdv = monthlyRows.reduce((s, r) => s + r.adv, 0);
   const sumMonthlyNet = monthlyRows.reduce((s, r) => s + r.net, 0);
+
+  const transferMonthlyRows = monthlyRows.filter((r) => r.paymentMethod === 'transfer');
+  const cashMonthlyRows = monthlyRows.filter((r) => r.paymentMethod === 'cash');
+  const coveredMonthlyRows = monthlyRows.filter((r) => r.isCovered);
+  const partialMonthlyRows = monthlyRows.filter((r) => r.isPartial);
+  // กลุ่มยังไม่จ่าย = ยังไม่ตรงรอบ และไม่ได้ถูกจ่ายรอบอื่นครอบคลุมครบ (รวมจ่ายบางส่วนไว้ติดตามยอดต่อ)
+  const pendingMonthlyRows = monthlyRows.filter((r) => !r.isPaid && !r.isCovered);
+
+  const sumMonthlyTransfer = transferMonthlyRows.reduce((s, r) => s + r.net, 0);
+  const sumMonthlyCash = cashMonthlyRows.reduce((s, r) => s + r.net, 0);
+  const sumMonthlyCovered = coveredMonthlyRows.reduce((s, r) => s + r.net, 0);
+  const sumMonthlyPending = pendingMonthlyRows.reduce((s, r) => s + r.net, 0);
+  const hasOverlapAny = coveredMonthlyRows.length > 0 || partialMonthlyRows.length > 0;
 
   // เตรียมข้อมูลตารางรายปี (รวมยอดที่จ่ายจริงในแต่ละเดือน 01 - 12)
   const yearlyRows = employees.map((emp, index) => {
@@ -111,7 +188,7 @@ export default function PayrollSummaryReportModal({
         index + 1,
         emp.name,
         ...monthTotals.map((val) => (val > 0 ? val.toLocaleString('en-US', { minimumFractionDigits: 0 }) : '-')),
-        yearTotal.toLocaleString('en-US', { minimumFractionDigits: 2 })
+        yearTotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
       ],
       monthTotals,
       yearTotal
@@ -123,39 +200,113 @@ export default function PayrollSummaryReportModal({
   );
   const grandYearlyTotal = yearlyRows.reduce((sum, r) => sum + r.yearTotal, 0);
 
+  const empIdSet = new Set(employees.map((e) => e.id));
+  const empNameById = Object.fromEntries(employees.map((e) => [e.id, e.name]));
+  const matchedYearlyPayrolls = yearlyPayrolls.filter((p) => empIdSet.has(p.user_id));
+  const yearlyTransferRecords = matchedYearlyPayrolls.filter((p) => p.payment_method !== 'cash');
+  const yearlyCashRecords = matchedYearlyPayrolls.filter((p) => p.payment_method === 'cash');
+  const yearlyTransferTotal = yearlyTransferRecords.reduce((sum, p) => sum + Number(p.net_amount || 0), 0);
+  const yearlyCashTotal = yearlyCashRecords.reduce((sum, p) => sum + Number(p.net_amount || 0), 0);
+
+  // ตรวจจับรายการจ่ายที่ช่วงวันที่ทับซ้อนกันของพนักงานคนเดียวกันในรอบปีที่เลือก (กันยอดรายปีบวมจากการบันทึกซ้ำ)
+  const yearlyOverlaps = [];
+  const yearlyOverlapCellSet = new Set();
+  const yearlyByEmp = {};
+  matchedYearlyPayrolls.forEach((rec) => {
+    const range = getPeriodDateStrings(rec.month, rec.period);
+    if (!range) return;
+    if (!yearlyByEmp[rec.user_id]) yearlyByEmp[rec.user_id] = [];
+    yearlyByEmp[rec.user_id].push({ ...rec, startStr: range.startStr, endStr: range.endStr });
+  });
+
+  Object.entries(yearlyByEmp).forEach(([empId, recs]) => {
+    const sorted = [...recs].sort((a, b) => a.startStr.localeCompare(b.startStr));
+    for (let i = 0; i < sorted.length; i += 1) {
+      for (let j = i + 1; j < sorted.length; j += 1) {
+        const a = sorted[i];
+        const b = sorted[j];
+        if (b.startStr > a.endStr) break;
+        const overlapEnd = a.endStr < b.endStr ? a.endStr : b.endStr;
+        yearlyOverlaps.push({
+          key: `${a.id}_${b.id}`,
+          empName: empNameById[empId] || 'พนักงาน',
+          monthLabel: a.month === b.month ? a.month : `${a.month} / ${b.month}`,
+          labelA: getPeriodLabel(a.period),
+          labelB: getPeriodLabel(b.period),
+          amountA: Number(a.net_amount || 0),
+          amountB: Number(b.net_amount || 0),
+          rangeText: `${formatThaiDate(b.startStr)} – ${formatThaiDate(overlapEnd)}`
+        });
+        yearlyOverlapCellSet.add(`${empId}_${a.month}`);
+        yearlyOverlapCellSet.add(`${empId}_${b.month}`);
+      }
+    }
+  });
+
   const handleDownloadExcelImage = () => {
     const shopName = selectedBranch?.shop_name || 'สาขาหลัก';
     if (reportTab === 'monthly') {
+      const headers = hasOverlapAny
+        ? ['ลำดับ', 'ชื่อพนักงาน', 'ประเภท', 'เวลาทำงาน', 'ค่าจ้างรวม', 'ค่า OT', 'หักสาย', 'หักเบิก', 'สถานะ', 'รอบที่จ่ายทับซ้อน', 'รับสุทธิ (บาท)']
+        : ['ลำดับ', 'ชื่อพนักงาน', 'ประเภท', 'เวลาทำงาน', 'ค่าจ้างรวม', 'ค่า OT', 'หักสาย', 'หักเบิก', 'สถานะ', 'รับสุทธิ (บาท)'];
+
+      const rows = monthlyRows.map((r) => {
+        const base = [
+          r.index,
+          r.name,
+          r.typeLabel,
+          r.workText,
+          r.gross.toFixed(2),
+          r.ot > 0 ? `+${r.ot.toFixed(2)}` : '0.00',
+          r.late > 0 ? `-${r.late.toFixed(2)}` : '0.00',
+          r.adv > 0 ? `-${r.adv.toFixed(2)}` : '0.00',
+          r.statusText
+        ];
+        if (hasOverlapAny) base.push(r.overlapShortText);
+        base.push(r.net.toFixed(2));
+        return base;
+      });
+
+      const footerRow = [
+        '',
+        `รวมทั้งหมด (${employees.length} คน)`,
+        '',
+        '',
+        sumMonthlyGross.toFixed(2),
+        sumMonthlyOt > 0 ? `+${sumMonthlyOt.toFixed(2)}` : '0.00',
+        sumMonthlyLate > 0 ? `-${sumMonthlyLate.toFixed(2)}` : '0.00',
+        sumMonthlyAdv > 0 ? `-${sumMonthlyAdv.toFixed(2)}` : '0.00',
+        ''
+      ];
+      if (hasOverlapAny) footerRow.push('');
+      footerRow.push(`฿${fmtMoney(sumMonthlyNet)}`);
+
+      const extraSubtitle = [
+        coveredMonthlyRows.length > 0 ? `จ่ายรอบอื่นแล้ว: ${coveredMonthlyRows.length} คน` : '',
+        partialMonthlyRows.length > 0 ? `จ่ายบางส่วน: ${partialMonthlyRows.length} คน` : ''
+      ]
+        .filter(Boolean)
+        .join(' | ');
+
       exportPayrollTableImage({
         title: `ตารางสรุปเงินเดือนพนักงาน - ร้าน${shopName}`,
-        subtitle: `ประจำเดือน: ${selectedMonth} | งวด: ${currentPeriodLabel}`,
-        headers: ['ลำดับ', 'ชื่อพนักงาน', 'ประเภท', 'เวลาทำงาน', 'ค่าจ้างรวม', 'ค่า OT', 'หักสาย', 'หักเบิก', 'สถานะ', 'รับสุทธิ (บาท)'],
-        rows: monthlyRows.map((r) => r.cells),
-        footerRow: [
-          '',
-          `รวมทั้งหมด (${employees.length} คน)`,
-          '',
-          '',
-          sumMonthlyGross.toFixed(2),
-          sumMonthlyOt > 0 ? `+${sumMonthlyOt.toFixed(2)}` : '0.00',
-          sumMonthlyLate > 0 ? `-${sumMonthlyLate.toFixed(2)}` : '0.00',
-          sumMonthlyAdv > 0 ? `-${sumMonthlyAdv.toFixed(2)}` : '0.00',
-          '',
-          `฿${sumMonthlyNet.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
-        ],
+        subtitle: `ประจำเดือน: ${selectedMonth} | งวด: ${currentPeriodLabel} | โอน: ฿${fmtMoney(sumMonthlyTransfer)} | เงินสด: ฿${fmtMoney(sumMonthlyCash)}${extraSubtitle ? ` | ${extraSubtitle}` : ''}`,
+        headers,
+        rows,
+        footerRow,
         fileName: `Payroll_${shopName}_${selectedMonth}.png`
       });
     } else {
       exportPayrollTableImage({
         title: `รายงานสรุปยอดจ่ายเงินเดือนรายปี ${selectedYear} - ร้าน${shopName}`,
-        subtitle: `สรุปยอดโอนจ่ายสุทธิ (รวมค่า OT) แยกตามรายเดือน (มกราคม - ธันวาคม ${selectedYear})`,
+        subtitle: `ยอดจ่ายสุทธิ (รวมค่า OT) ปี ${selectedYear} | โอน: ฿${fmtMoney(yearlyTransferTotal)} | เงินสด: ฿${fmtMoney(yearlyCashTotal)}${yearlyOverlaps.length > 0 ? ` | พบช่วงวันที่ทับซ้อน ${yearlyOverlaps.length} คู่` : ''}`,
         headers: ['ลำดับ', 'ชื่อพนักงาน', ...shortMonths, 'รวมทั้งปี (บาท)'],
         rows: yearlyRows.map((r) => r.cells),
         footerRow: [
           '',
           'รวมรายจ่ายทั้งร้าน',
           ...yearlyColTotals.map((v) => (v > 0 ? v.toLocaleString('en-US', { minimumFractionDigits: 0 }) : '-')),
-          `฿${grandYearlyTotal.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
+          `฿${fmtMoney(grandYearlyTotal)}`
         ],
         fileName: `Payroll_Yearly_${shopName}_${selectedYear}.png`
       });
@@ -242,141 +393,332 @@ export default function PayrollSummaryReportModal({
         </div>
 
         {/* พื้นที่ตารางเสมือน Excel เลื่อนซ้าย-ขวาได้ */}
-        <div className="p-4 sm:p-6 overflow-auto flex-1 bg-white">
+        <div className="p-4 sm:p-6 overflow-auto flex-1 bg-white space-y-3">
           {reportTab === 'monthly' ? (
-            <div className="border border-gray-300 rounded-xl overflow-x-auto shadow-xs">
-              <table className="w-full border-collapse text-xs whitespace-nowrap">
-                <thead>
-                  <tr className="bg-slate-200 text-slate-800 font-bold">
-                    <th className="border border-gray-300 px-3 py-2.5 text-center w-12">#</th>
-                    <th className="border border-gray-300 px-3 py-2.5 text-left sticky left-0 bg-slate-200 z-10">
-                      ชื่อพนักงาน
-                    </th>
-                    <th className="border border-gray-300 px-3 py-2.5 text-center">ประเภท</th>
-                    <th className="border border-gray-300 px-3 py-2.5 text-right">เวลาทำงาน</th>
-                    <th className="border border-gray-300 px-3 py-2.5 text-right">ค่าจ้างรวม</th>
-                    <th className="border border-gray-300 px-3 py-2.5 text-right text-teal-800">ค่า OT</th>
-                    <th className="border border-gray-300 px-3 py-2.5 text-right text-red-700">หักสาย</th>
-                    <th className="border border-gray-300 px-3 py-2.5 text-right text-red-700">หักเบิก</th>
-                    <th className="border border-gray-300 px-3 py-2.5 text-center">สถานะ</th>
-                    <th className="border border-gray-300 px-3 py-2.5 text-right text-[#15803d]">รับสุทธิ (บาท)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {monthlyRows.map((r, idx) => (
-                    <tr key={r.id} className={idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'}>
-                      <td className="border border-gray-300 px-3 py-2 text-center text-gray-500">{r.cells[0]}</td>
-                      <td className="border border-gray-300 px-3 py-2 font-bold text-gray-800 sticky left-0 bg-inherit z-10">
-                        {r.cells[1]}
-                      </td>
-                      <td className="border border-gray-300 px-3 py-2 text-center text-gray-600">{r.cells[2]}</td>
-                      <td className="border border-gray-300 px-3 py-2 text-right font-mono">{r.cells[3]}</td>
-                      <td className="border border-gray-300 px-3 py-2 text-right font-mono">{r.cells[4]}</td>
-                      <td
-                        className={`border border-gray-300 px-3 py-2 text-right font-mono ${
-                          r.ot > 0 ? 'text-[#15803d] font-bold' : 'text-gray-400'
-                        }`}
-                      >
-                        {r.cells[5]}
-                      </td>
-                      <td className="border border-gray-300 px-3 py-2 text-right font-mono text-red-600">{r.cells[6]}</td>
-                      <td className="border border-gray-300 px-3 py-2 text-right font-mono text-red-600">{r.cells[7]}</td>
-                      <td className="border border-gray-300 px-3 py-2 text-center">
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                            r.cells[8] === 'โอนแล้ว'
-                              ? 'bg-emerald-100 text-emerald-700'
-                              : 'bg-amber-100 text-amber-700'
+            <>
+              {/* สรุปยอดแยกช่องทางจ่าย & สถานะความครอบคลุม (รายเดือน) */}
+              <div
+                className={`grid grid-cols-1 gap-2 text-xs ${
+                  coveredMonthlyRows.length > 0 ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-3'
+                }`}
+              >
+                <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                  <span className="flex items-center space-x-1.5 text-emerald-800 font-bold">
+                    <CreditCard size={14} className="shrink-0" />
+                    <span>โอนแล้ว ({transferMonthlyRows.length} คน)</span>
+                  </span>
+                  <span className="font-mono font-extrabold text-[#15803d]">
+                    ฿{fmtMoney(sumMonthlyTransfer)}
+                  </span>
+                </div>
+                <div className="bg-blue-50/70 border border-blue-200 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                  <span className="flex items-center space-x-1.5 text-blue-800 font-bold">
+                    <Banknote size={14} className="shrink-0" />
+                    <span>จ่ายเงินสด ({cashMonthlyRows.length} คน)</span>
+                  </span>
+                  <span className="font-mono font-extrabold text-blue-700">
+                    ฿{fmtMoney(sumMonthlyCash)}
+                  </span>
+                </div>
+                {coveredMonthlyRows.length > 0 && (
+                  <div className="bg-indigo-50/80 border border-indigo-200 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="flex items-center space-x-1.5 text-indigo-800 font-bold">
+                        <Layers size={14} className="shrink-0" />
+                        <span>จ่ายรอบอื่นแล้ว ({coveredMonthlyRows.length} คน)</span>
+                      </span>
+                      <span className="text-[10px] text-indigo-600 block">
+                        ประมาณการช่วงนี้ (ดูยอดจริงในตาราง)
+                      </span>
+                    </div>
+                    <span className="font-mono font-extrabold text-indigo-700 shrink-0">
+                      ฿{fmtMoney(sumMonthlyCovered)}
+                    </span>
+                  </div>
+                )}
+                <div className="bg-amber-50/70 border border-amber-200 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="flex items-center space-x-1.5 text-amber-800 font-bold">
+                      <Clock size={14} className="shrink-0" />
+                      <span>ยังไม่จ่าย ({pendingMonthlyRows.length} คน)</span>
+                    </span>
+                    {partialMonthlyRows.length > 0 && (
+                      <span className="text-[10px] text-orange-700 font-semibold block">
+                        รวมจ่ายบางส่วน {partialMonthlyRows.length} คน
+                      </span>
+                    )}
+                  </div>
+                  <span className="font-mono font-extrabold text-amber-700 shrink-0">
+                    ฿{fmtMoney(sumMonthlyPending)}
+                  </span>
+                </div>
+              </div>
+
+              {hasOverlapAny && (
+                <div className="bg-indigo-50/70 border border-indigo-200 text-indigo-950 rounded-xl px-3 py-2 text-[11px] flex items-start space-x-2">
+                  <AlertTriangle size={15} className="text-indigo-600 shrink-0 mt-0.5" />
+                  <p className="leading-snug">
+                    พบพนักงานที่มีรายการจ่ายจากรอบอื่นทับซ้อนช่วงวันที่นี้ ระบบแยกสถานะ{' '}
+                    <strong>จ่ายรอบอื่นแล้ว</strong> และ <strong>จ่ายบางส่วน</strong> ออกจากรายการ{' '}
+                    <strong>ยังไม่จ่าย</strong> พร้อมแสดงรอบที่เคยจ่ายจริงในคอลัมน์{' '}
+                    <strong>รอบที่จ่ายทับซ้อน</strong>
+                  </p>
+                </div>
+              )}
+
+              <div className="border border-gray-300 rounded-xl overflow-x-auto shadow-xs">
+                <table className="w-full border-collapse text-xs whitespace-nowrap">
+                  <thead>
+                    <tr className="bg-slate-200 text-slate-800 font-bold">
+                      <th className="border border-gray-300 px-3 py-2.5 text-center w-12">#</th>
+                      <th className="border border-gray-300 px-3 py-2.5 text-left sticky left-0 bg-slate-200 z-10">
+                        ชื่อพนักงาน
+                      </th>
+                      <th className="border border-gray-300 px-3 py-2.5 text-center">ประเภท</th>
+                      <th className="border border-gray-300 px-3 py-2.5 text-right">เวลาทำงาน</th>
+                      <th className="border border-gray-300 px-3 py-2.5 text-right">ค่าจ้างรวม</th>
+                      <th className="border border-gray-300 px-3 py-2.5 text-right text-teal-800">ค่า OT</th>
+                      <th className="border border-gray-300 px-3 py-2.5 text-right text-red-700">หักสาย</th>
+                      <th className="border border-gray-300 px-3 py-2.5 text-right text-red-700">หักเบิก</th>
+                      <th className="border border-gray-300 px-3 py-2.5 text-center">สถานะ</th>
+                      {hasOverlapAny && (
+                        <th className="border border-gray-300 px-3 py-2.5 text-left text-indigo-900">
+                          รอบที่จ่ายทับซ้อน
+                        </th>
+                      )}
+                      <th className="border border-gray-300 px-3 py-2.5 text-right text-[#15803d]">รับสุทธิ (บาท)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {monthlyRows.map((r, idx) => (
+                      <tr key={r.id} className={idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'}>
+                        <td className="border border-gray-300 px-3 py-2 text-center text-gray-500">{r.index}</td>
+                        <td className="border border-gray-300 px-3 py-2 font-bold text-gray-800 sticky left-0 bg-inherit z-10">
+                          {r.name}
+                        </td>
+                        <td className="border border-gray-300 px-3 py-2 text-center text-gray-600">{r.typeLabel}</td>
+                        <td className="border border-gray-300 px-3 py-2 text-right font-mono">{r.workText}</td>
+                        <td className="border border-gray-300 px-3 py-2 text-right font-mono">{r.gross.toFixed(2)}</td>
+                        <td
+                          className={`border border-gray-300 px-3 py-2 text-right font-mono ${
+                            r.ot > 0 ? 'text-[#15803d] font-bold' : 'text-gray-400'
                           }`}
                         >
-                          {r.cells[8]}
-                        </span>
+                          {r.ot > 0 ? `+${r.ot.toFixed(2)}` : '0.00'}
+                        </td>
+                        <td className="border border-gray-300 px-3 py-2 text-right font-mono text-red-600">
+                          {r.late > 0 ? `-${r.late.toFixed(2)}` : '0.00'}
+                        </td>
+                        <td className="border border-gray-300 px-3 py-2 text-right font-mono text-red-600">
+                          {r.adv > 0 ? `-${r.adv.toFixed(2)}` : '0.00'}
+                        </td>
+                        <td className="border border-gray-300 px-3 py-2 text-center">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                              r.paymentMethod === 'cash'
+                                ? 'bg-blue-100 text-blue-700'
+                                : r.paymentMethod === 'transfer'
+                                ? 'bg-emerald-100 text-emerald-700'
+                                : r.isCovered
+                                ? 'bg-indigo-100 text-indigo-700'
+                                : r.isPartial
+                                ? 'bg-orange-100 text-orange-700'
+                                : 'bg-amber-100 text-amber-700'
+                            }`}
+                          >
+                            {r.statusText}
+                          </span>
+                        </td>
+                        {hasOverlapAny && (
+                          <td className="border border-gray-300 px-3 py-2 text-left text-[11px]">
+                            {(r.isCovered || r.isPartial) && r.overlapRecords.length > 0 ? (
+                              <div className="space-y-0.5">
+                                {r.isPartial && r.cov && (
+                                  <span className="block text-[10px] font-bold text-orange-700">
+                                    ทับซ้อน {r.cov.coveredDays}/{r.cov.totalTargetDays} วัน
+                                  </span>
+                                )}
+                                {r.overlapRecords.map((rec) => {
+                                  const recIsCash = rec.paymentMethod === 'cash';
+                                  return (
+                                    <div key={rec.id} className="leading-snug">
+                                      <span className="font-semibold text-gray-800">{rec.periodLabel}</span>{' '}
+                                      <span
+                                        className={`font-bold ${
+                                          recIsCash ? 'text-blue-700' : 'text-emerald-700'
+                                        }`}
+                                      >
+                                        ({recIsCash ? 'เงินสด' : 'โอน'})
+                                      </span>{' '}
+                                      <span className="font-mono text-gray-600">
+                                        ฿{fmtMoney(rec.net_amount)}
+                                      </span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <span className="text-gray-300">-</span>
+                            )}
+                          </td>
+                        )}
+                        <td
+                          className={`border border-gray-300 px-3 py-2 text-right font-mono font-extrabold ${
+                            r.isCovered ? 'text-indigo-700' : 'text-[#15803d]'
+                          }`}
+                        >
+                          {r.net.toFixed(2)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-emerald-50 font-extrabold text-emerald-900">
+                      <td colSpan={4} className="border border-gray-300 px-3 py-2.5 text-left">
+                        รวมทั้งหมด ({employees.length} คน)
                       </td>
-                      <td className="border border-gray-300 px-3 py-2 text-right font-mono font-extrabold text-[#15803d]">
-                        {r.cells[9]}
+                      <td className="border border-gray-300 px-3 py-2.5 text-right font-mono">
+                        {sumMonthlyGross.toFixed(2)}
+                      </td>
+                      <td className="border border-gray-300 px-3 py-2.5 text-right font-mono text-[#15803d]">
+                        {sumMonthlyOt > 0 ? `+${sumMonthlyOt.toFixed(2)}` : '0.00'}
+                      </td>
+                      <td className="border border-gray-300 px-3 py-2.5 text-right font-mono text-red-700">
+                        {sumMonthlyLate > 0 ? `-${sumMonthlyLate.toFixed(2)}` : '0.00'}
+                      </td>
+                      <td className="border border-gray-300 px-3 py-2.5 text-right font-mono text-red-700">
+                        {sumMonthlyAdv > 0 ? `-${sumMonthlyAdv.toFixed(2)}` : '0.00'}
+                      </td>
+                      <td className="border border-gray-300 px-3 py-2.5"></td>
+                      {hasOverlapAny && <td className="border border-gray-300 px-3 py-2.5"></td>}
+                      <td className="border border-gray-300 px-3 py-2.5 text-right font-mono text-sm text-[#15803d]">
+                        ฿{fmtMoney(sumMonthlyNet)}
                       </td>
                     </tr>
-                  ))}
-                </tbody>
-                <tfoot>
-                  <tr className="bg-emerald-50 font-extrabold text-emerald-900">
-                    <td colSpan={4} className="border border-gray-300 px-3 py-2.5 text-left">
-                      รวมทั้งหมด ({employees.length} คน)
-                    </td>
-                    <td className="border border-gray-300 px-3 py-2.5 text-right font-mono">
-                      {sumMonthlyGross.toFixed(2)}
-                    </td>
-                    <td className="border border-gray-300 px-3 py-2.5 text-right font-mono text-[#15803d]">
-                      {sumMonthlyOt > 0 ? `+${sumMonthlyOt.toFixed(2)}` : '0.00'}
-                    </td>
-                    <td className="border border-gray-300 px-3 py-2.5 text-right font-mono text-red-700">
-                      {sumMonthlyLate > 0 ? `-${sumMonthlyLate.toFixed(2)}` : '0.00'}
-                    </td>
-                    <td className="border border-gray-300 px-3 py-2.5 text-right font-mono text-red-700">
-                      {sumMonthlyAdv > 0 ? `-${sumMonthlyAdv.toFixed(2)}` : '0.00'}
-                    </td>
-                    <td className="border border-gray-300 px-3 py-2.5"></td>
-                    <td className="border border-gray-300 px-3 py-2.5 text-right font-mono text-sm text-[#15803d]">
-                      ฿{sumMonthlyNet.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                    </td>
-                  </tr>
-                </tfoot>
-              </table>
-            </div>
+                  </tfoot>
+                </table>
+              </div>
+            </>
           ) : loadingYear ? (
             <div className="text-center py-12 text-gray-400 text-xs">กำลังโหลดสรุปข้อมูลทั้งปี {selectedYear}...</div>
           ) : (
-            <div className="border border-gray-300 rounded-xl overflow-x-auto shadow-xs">
-              <table className="w-full border-collapse text-xs whitespace-nowrap">
-                <thead>
-                  <tr className="bg-slate-200 text-slate-800 font-bold">
-                    <th className="border border-gray-300 px-2.5 py-2.5 text-center w-10">#</th>
-                    <th className="border border-gray-300 px-3 py-2.5 text-left sticky left-0 bg-slate-200 z-10">
-                      ชื่อพนักงาน
-                    </th>
-                    {shortMonths.map((m) => (
-                      <th key={m} className="border border-gray-300 px-2.5 py-2.5 text-right">
-                        {m}
-                      </th>
+            <>
+              {/* สรุปยอดแยกช่องทางจ่าย (รายปี) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                  <span className="flex items-center space-x-1.5 text-emerald-800 font-bold">
+                    <CreditCard size={14} className="shrink-0" />
+                    <span>โอนจ่ายทั้งปี ({yearlyTransferRecords.length} รายการ)</span>
+                  </span>
+                  <span className="font-mono font-extrabold text-[#15803d]">
+                    ฿{fmtMoney(yearlyTransferTotal)}
+                  </span>
+                </div>
+                <div className="bg-blue-50/70 border border-blue-200 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                  <span className="flex items-center space-x-1.5 text-blue-800 font-bold">
+                    <Banknote size={14} className="shrink-0" />
+                    <span>จ่ายเงินสดทั้งปี ({yearlyCashRecords.length} รายการ)</span>
+                  </span>
+                  <span className="font-mono font-extrabold text-blue-700">
+                    ฿{fmtMoney(yearlyCashTotal)}
+                  </span>
+                </div>
+              </div>
+
+              {/* แจ้งเตือนหากพบรายการบันทึกจ่ายช่วงวันที่ทับซ้อนกันในปีนี้ */}
+              {yearlyOverlaps.length > 0 && (
+                <div className="bg-orange-50 border border-orange-300 text-orange-950 rounded-xl p-3 text-xs space-y-1.5">
+                  <div className="flex items-start space-x-2">
+                    <AlertTriangle size={16} className="text-orange-600 shrink-0 mt-0.5" />
+                    <p className="font-bold">
+                      พบรายการจ่ายที่มีช่วงวันที่ทับซ้อนกัน {yearlyOverlaps.length} คู่ในปี {selectedYear} (ช่องเดือนถูกไฮไลต์สีส้ม)
+                    </p>
+                  </div>
+                  <div className="max-h-28 overflow-y-auto space-y-1 pl-6 text-[11px] text-orange-900">
+                    {yearlyOverlaps.map((ov) => (
+                      <p key={ov.key}>
+                        • <strong>{ov.empName}</strong> ({ov.monthLabel}): {ov.labelA} (฿{fmtMoney(ov.amountA)}) ทับซ้อนกับ{' '}
+                        {ov.labelB} (฿{fmtMoney(ov.amountB)}) ช่วง {ov.rangeText}
+                      </p>
                     ))}
-                    <th className="border border-gray-300 px-3 py-2.5 text-right text-[#15803d]">รวมทั้งปี</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {yearlyRows.map((r, idx) => (
-                    <tr key={r.id} className={idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'}>
-                      <td className="border border-gray-300 px-2.5 py-2 text-center text-gray-500">{r.cells[0]}</td>
-                      <td className="border border-gray-300 px-3 py-2 font-bold text-gray-800 sticky left-0 bg-inherit z-10">
-                        {r.cells[1]}
+                  </div>
+                </div>
+              )}
+
+              <div className="border border-gray-300 rounded-xl overflow-x-auto shadow-xs">
+                <table className="w-full border-collapse text-xs whitespace-nowrap">
+                  <thead>
+                    <tr className="bg-slate-200 text-slate-800 font-bold">
+                      <th className="border border-gray-300 px-2.5 py-2.5 text-center w-10">#</th>
+                      <th className="border border-gray-300 px-3 py-2.5 text-left sticky left-0 bg-slate-200 z-10">
+                        ชื่อพนักงาน
+                      </th>
+                      {shortMonths.map((m) => (
+                        <th key={m} className="border border-gray-300 px-2.5 py-2.5 text-right">
+                          {m}
+                        </th>
+                      ))}
+                      <th className="border border-gray-300 px-3 py-2.5 text-right text-[#15803d]">รวมทั้งปี</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {yearlyRows.map((r, idx) => (
+                      <tr key={r.id} className={idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'}>
+                        <td className="border border-gray-300 px-2.5 py-2 text-center text-gray-500">{r.cells[0]}</td>
+                        <td className="border border-gray-300 px-3 py-2 font-bold text-gray-800 sticky left-0 bg-inherit z-10">
+                          {r.cells[1]}
+                        </td>
+                        {r.cells.slice(2, 14).map((val, mIdx) => {
+                          const mKey = `${selectedYear}-${String(mIdx + 1).padStart(2, '0')}`;
+                          const hasCellOverlap = yearlyOverlapCellSet.has(`${r.id}_${mKey}`);
+                          return (
+                            <td
+                              key={mIdx}
+                              title={
+                                hasCellOverlap
+                                  ? 'พบรายการจ่ายช่วงวันที่ทับซ้อนกันในเดือนนี้ โปรดตรวจสอบรายการด้านบน'
+                                  : undefined
+                              }
+                              className={`border border-gray-300 px-2.5 py-2 text-right font-mono ${
+                                hasCellOverlap
+                                  ? 'bg-orange-100/80 text-orange-900 font-bold'
+                                  : 'text-gray-700'
+                              }`}
+                            >
+                              {val}
+                              {hasCellOverlap ? ' *' : ''}
+                            </td>
+                          );
+                        })}
+                        <td className="border border-gray-300 px-3 py-2 text-right font-mono font-extrabold text-[#15803d]">
+                          {r.cells[14]}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-emerald-50 font-extrabold text-emerald-900">
+                      <td colSpan={2} className="border border-gray-300 px-3 py-2.5 text-left sticky left-0 bg-emerald-50 z-10">
+                        รวมรายจ่ายทั้งร้าน
                       </td>
-                      {r.cells.slice(2, 14).map((val, mIdx) => (
-                        <td key={mIdx} className="border border-gray-300 px-2.5 py-2 text-right font-mono text-gray-700">
-                          {val}
+                      {yearlyColTotals.map((val, idx) => (
+                        <td key={idx} className="border border-gray-300 px-2.5 py-2.5 text-right font-mono">
+                          {val > 0 ? val.toLocaleString('en-US', { minimumFractionDigits: 0 }) : '-'}
                         </td>
                       ))}
-                      <td className="border border-gray-300 px-3 py-2 text-right font-mono font-extrabold text-[#15803d]">
-                        {r.cells[14]}
+                      <td className="border border-gray-300 px-3 py-2.5 text-right font-mono text-sm text-[#15803d]">
+                        ฿{fmtMoney(grandYearlyTotal)}
                       </td>
                     </tr>
-                  ))}
-                </tbody>
-                <tfoot>
-                  <tr className="bg-emerald-50 font-extrabold text-emerald-900">
-                    <td colSpan={2} className="border border-gray-300 px-3 py-2.5 text-left sticky left-0 bg-emerald-50 z-10">
-                      รวมรายจ่ายทั้งร้าน
-                    </td>
-                    {yearlyColTotals.map((val, idx) => (
-                      <td key={idx} className="border border-gray-300 px-2.5 py-2.5 text-right font-mono">
-                        {val > 0 ? val.toLocaleString('en-US', { minimumFractionDigits: 0 }) : '-'}
-                      </td>
-                    ))}
-                    <td className="border border-gray-300 px-3 py-2.5 text-right font-mono text-sm text-[#15803d]">
-                      ฿{grandYearlyTotal.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                    </td>
-                  </tr>
-                </tfoot>
-              </table>
-            </div>
+                  </tfoot>
+                </table>
+              </div>
+              {yearlyOverlaps.length > 0 && (
+                <p className="text-[11px] text-orange-700">
+                  * หมายเหตุ: ช่องที่มีเครื่องหมาย * คือเดือนที่พบรายการบันทึกจ่ายช่วงวันที่ทับซ้อนกัน กรุณาตรวจสอบว่าเป็นการจ่ายเพิ่มจริงหรือไม่
+                </p>
+              )}
+            </>
           )}
         </div>
       </div>

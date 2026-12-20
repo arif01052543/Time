@@ -1,3 +1,22 @@
+// รายการตัวเลือกรอบการจ่ายเงินกลาง (ใช้ร่วมกันทั้งฝั่งแอดมินและพนักงาน)
+export const PAYROLL_PERIOD_OPTIONS = [
+  { key: 'full', label: 'เต็มเดือน (1 - สิ้นเดือน)', group: 'รายเดือน / ครึ่งเดือน' },
+  { key: 'half1', label: 'งวดแรก (วันที่ 1 - 15)', group: 'รายเดือน / ครึ่งเดือน' },
+  { key: 'half2', label: 'งวดหลัง (16 - สิ้นเดือน)', group: 'รายเดือน / ครึ่งเดือน' },
+  { key: 'week1', label: 'ราย 7 วัน - งวด 1 (วันที่ 1 - 7)', group: 'งวด 7 วันจ่ายครั้ง' },
+  { key: 'week2', label: 'ราย 7 วัน - งวด 2 (วันที่ 8 - 14)', group: 'งวด 7 วันจ่ายครั้ง' },
+  { key: 'week3', label: 'ราย 7 วัน - งวด 3 (วันที่ 15 - 21)', group: 'งวด 7 วันจ่ายครั้ง' },
+  { key: 'week4', label: 'ราย 7 วัน - งวด 4 (วันที่ 22 - สิ้นเดือน)', group: 'งวด 7 วันจ่ายครั้ง' },
+  { key: 'custom', label: 'กำหนดช่วงวันที่เอง', group: 'กำหนดเอง' }
+];
+
+const DATE_STR_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+const toUtcDayNum = (dateStr) => {
+  const [y, m, d] = String(dateStr).split('-').map(Number);
+  return Math.floor(Date.UTC(y, m - 1, d) / 86400000);
+};
+
 // ฟังก์ชันคำนวณนาทีมาสาย (รองรับทั้งกะรายวันจากตารางกะ และเวลากะคงที่)
 export const calculateLateMinutes = (entryTimeStr, shiftStartStr) => {
   if (!entryTimeStr || !shiftStartStr) return 0;
@@ -59,6 +78,225 @@ export const formatThaiDate = (dateStr) => {
   if (parts.length !== 3 || parts.some(isNaN)) return String(dateStr);
   const dt = new Date(parts[0], parts[1] - 1, parts[2]);
   return dt.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
+};
+
+// แปลงรหัสรอบ (period) เป็นชื่อภาษาไทยที่อ่านง่าย
+export const getPeriodLabel = (periodKey) => {
+  if (!periodKey) return '';
+  const found = PAYROLL_PERIOD_OPTIONS.find((p) => p.key === periodKey);
+  if (found) return found.label;
+
+  if (String(periodKey).startsWith('custom_')) {
+    const [, s, e] = String(periodKey).split('_');
+    if (DATE_STR_RE.test(s || '') && DATE_STR_RE.test(e || '')) {
+      const start = s <= e ? s : e;
+      const end = s <= e ? e : s;
+      return `กำหนดเอง (${formatThaiDate(start)} - ${formatThaiDate(end)})`;
+    }
+    return 'กำหนดช่วงวันที่เอง';
+  }
+
+  return String(periodKey);
+};
+
+// แปลงเดือน (YYYY-MM) และรหัสรอบ (period) เป็นช่วงวันที่จริง { startStr, endStr }
+export const getPeriodDateStrings = (monthStr, periodKey) => {
+  if (!periodKey) return null;
+
+  if (String(periodKey).startsWith('custom_')) {
+    const [, rawStart, rawEnd] = String(periodKey).split('_');
+    if (!DATE_STR_RE.test(rawStart || '') || !DATE_STR_RE.test(rawEnd || '')) {
+      return null;
+    }
+    return rawStart <= rawEnd
+      ? { startStr: rawStart, endStr: rawEnd }
+      : { startStr: rawEnd, endStr: rawStart };
+  }
+
+  if (!monthStr || !/^\d{4}-\d{2}$/.test(String(monthStr))) return null;
+  const [year, monthNum] = String(monthStr).split('-').map(Number);
+  const mm = String(monthNum).padStart(2, '0');
+  const lastDay = String(new Date(year, monthNum, 0).getDate()).padStart(2, '0');
+
+  if (periodKey === 'full') return { startStr: `${year}-${mm}-01`, endStr: `${year}-${mm}-${lastDay}` };
+  if (periodKey === 'half1') return { startStr: `${year}-${mm}-01`, endStr: `${year}-${mm}-15` };
+  if (periodKey === 'half2') return { startStr: `${year}-${mm}-16`, endStr: `${year}-${mm}-${lastDay}` };
+  if (periodKey === 'week1') return { startStr: `${year}-${mm}-01`, endStr: `${year}-${mm}-07` };
+  if (periodKey === 'week2') return { startStr: `${year}-${mm}-08`, endStr: `${year}-${mm}-14` };
+  if (periodKey === 'week3') return { startStr: `${year}-${mm}-15`, endStr: `${year}-${mm}-21` };
+  if (periodKey === 'week4') return { startStr: `${year}-${mm}-22`, endStr: `${year}-${mm}-${lastDay}` };
+
+  return null;
+};
+
+// คืนค่ารายการเดือน (YYYY-MM) ทั้งหมดที่ช่วงวันที่พาดผ่าน (รองรับช่วงกำหนดเองข้ามเดือน)
+export const getMonthsInRange = (startStr, endStr, fallbackMonth = '') => {
+  const monthSet = new Set();
+  if (fallbackMonth && /^\d{4}-\d{2}$/.test(fallbackMonth)) {
+    monthSet.add(fallbackMonth);
+  }
+  if (DATE_STR_RE.test(startStr || '') && DATE_STR_RE.test(endStr || '')) {
+    const s = startStr <= endStr ? startStr : endStr;
+    const e = startStr <= endStr ? endStr : startStr;
+    let [y, m] = s.slice(0, 7).split('-').map(Number);
+    const [ey, em] = e.slice(0, 7).split('-').map(Number);
+    let guard = 0;
+    while ((y < ey || (y === ey && m <= em)) && guard < 24) {
+      monthSet.add(`${y}-${String(m).padStart(2, '0')}`);
+      m += 1;
+      if (m > 12) {
+        m = 1;
+        y += 1;
+      }
+      guard += 1;
+    }
+  }
+  return Array.from(monthSet).sort();
+};
+
+// วิเคราะห์ความทับซ้อนของรายการจ่ายเงินในตาราง payrolls เทียบกับงวดที่กำลังเปิดดู
+// คืนค่า status: 'exact' (ตรงรอบ) | 'covered' (จ่ายรอบอื่นครอบคลุมครบแล้ว) | 'partial' (ทับซ้อนบางวัน) | 'none'
+export const analyzePayrollCoverage = (
+  records = [],
+  selectedMonth,
+  activePeriodKey,
+  activeStartStr,
+  activeEndStr
+) => {
+  const hasTargetRange =
+    DATE_STR_RE.test(activeStartStr || '') && DATE_STR_RE.test(activeEndStr || '');
+  const targetStart = hasTargetRange
+    ? activeStartStr <= activeEndStr
+      ? activeStartStr
+      : activeEndStr
+    : '';
+  const targetEnd = hasTargetRange
+    ? activeStartStr <= activeEndStr
+      ? activeEndStr
+      : activeStartStr
+    : '';
+
+  const exactRecords = [];
+  const overlapRecords = [];
+  const otherRecords = [];
+  const allAnnotatedRecords = [];
+  const intervals = [];
+
+  (records || []).forEach((rec) => {
+    const paymentMethod = rec.payment_method === 'cash' ? 'cash' : 'transfer';
+    const range = getPeriodDateStrings(rec.month, rec.period);
+    const periodLabel = getPeriodLabel(rec.period);
+    const isCustom = String(rec.period || '').startsWith('custom_');
+
+    const isExactMatch =
+      rec.period === activePeriodKey && (isCustom || rec.month === selectedMonth);
+
+    let relation = 'other';
+    let isSameDates = false;
+
+    if (isExactMatch) {
+      relation = 'exact';
+      isSameDates = true;
+    } else if (range && hasTargetRange) {
+      const overlaps = range.startStr <= targetEnd && range.endStr >= targetStart;
+      if (overlaps) {
+        isSameDates = range.startStr === targetStart && range.endStr === targetEnd;
+        const coversAll = range.startStr <= targetStart && range.endStr >= targetEnd;
+        relation = coversAll ? 'covered' : 'partial';
+
+        const clampStart = range.startStr > targetStart ? range.startStr : targetStart;
+        const clampEnd = range.endStr < targetEnd ? range.endStr : targetEnd;
+        intervals.push([toUtcDayNum(clampStart), toUtcDayNum(clampEnd)]);
+      }
+    }
+
+    const annotated = {
+      ...rec,
+      paymentMethod,
+      periodLabel,
+      startStr: range?.startStr || '',
+      endStr: range?.endStr || '',
+      relation,
+      isSameDates
+    };
+
+    allAnnotatedRecords.push(annotated);
+    if (relation === 'exact') exactRecords.push(annotated);
+    else if (relation === 'covered' || relation === 'partial') overlapRecords.push(annotated);
+    else otherRecords.push(annotated);
+  });
+
+  // รวมช่วงวันที่ที่จ่ายไปแล้ว (รองรับกรณีจ่าย งวด 1-15 + งวด 16-สิ้นเดือน แล้วมาเปิดดู เต็มเดือน)
+  let coveredDays = 0;
+  if (intervals.length > 0) {
+    intervals.sort((a, b) => a[0] - b[0]);
+    const merged = [intervals[0].slice()];
+    for (let i = 1; i < intervals.length; i += 1) {
+      const [s, e] = intervals[i];
+      const last = merged[merged.length - 1];
+      if (s <= last[1] + 1) {
+        last[1] = Math.max(last[1], e);
+      } else {
+        merged.push([s, e]);
+      }
+    }
+    coveredDays = merged.reduce((sum, [s, e]) => sum + (e - s + 1), 0);
+  }
+
+  const totalTargetDays = hasTargetRange
+    ? toUtcDayNum(targetEnd) - toUtcDayNum(targetStart) + 1
+    : 0;
+  const isFullyCoveredByOverlap = totalTargetDays > 0 && coveredDays >= totalTargetDays;
+
+  let status = 'none';
+  if (exactRecords.length > 0) status = 'exact';
+  else if (overlapRecords.length > 0 && isFullyCoveredByOverlap) status = 'covered';
+  else if (overlapRecords.length > 0) status = 'partial';
+
+  const sumByMethod = (list) => {
+    const transfer = Number(
+      list
+        .filter((r) => r.paymentMethod !== 'cash')
+        .reduce((sum, r) => sum + Number(r.net_amount || 0), 0)
+        .toFixed(2)
+    );
+    const cash = Number(
+      list
+        .filter((r) => r.paymentMethod === 'cash')
+        .reduce((sum, r) => sum + Number(r.net_amount || 0), 0)
+        .toFixed(2)
+    );
+    return { transfer, cash, total: Number((transfer + cash).toFixed(2)) };
+  };
+
+  const exactTotals = sumByMethod(exactRecords);
+  const overlapTotals = sumByMethod(overlapRecords);
+
+  let overlapMethodSummary = null;
+  if (overlapRecords.length > 0) {
+    const hasCash = overlapRecords.some((r) => r.paymentMethod === 'cash');
+    const hasTransfer = overlapRecords.some((r) => r.paymentMethod !== 'cash');
+    if (hasCash && hasTransfer) overlapMethodSummary = 'mixed';
+    else if (hasCash) overlapMethodSummary = 'cash';
+    else overlapMethodSummary = 'transfer';
+  }
+
+  return {
+    status,
+    exactRecords,
+    overlapRecords,
+    otherRecords,
+    allAnnotatedRecords,
+    coveredDays,
+    totalTargetDays,
+    exactTotal: exactTotals.total,
+    exactTransferTotal: exactTotals.transfer,
+    exactCashTotal: exactTotals.cash,
+    overlapTotal: overlapTotals.total,
+    overlapTransferTotal: overlapTotals.transfer,
+    overlapCashTotal: overlapTotals.cash,
+    overlapMethodSummary
+  };
 };
 
 // แปลง Data URL หรือ URL รูปภาพเป็น Blob
@@ -142,11 +380,32 @@ const drawRightTextSafe = (ctx, text, rightX, y, maxWidth) => {
   ctx.fillText(safeStr, Math.max(0, rightX - textWidth), y);
 };
 
+// วาดข้อความกึ่งกลางช่องแบบปลอดภัย 100% บน iOS Safari
+const drawCenteredTextSafe = (ctx, text, cellX, cellWidth, y, maxWidth) => {
+  const safeStr = fitText(ctx, text, maxWidth);
+  const textWidth = ctx.measureText(safeStr).width;
+  ctx.textAlign = 'left';
+  ctx.fillText(safeStr, cellX + (cellWidth - textWidth) / 2, y);
+};
+
+// กำหนดสีช่องสถานะการจ่ายในตารางสรุป
+const getStatusStyle = (val) => {
+  if (val === 'โอนแล้ว') return { bg: '#dcfce7', color: '#15803d' };
+  if (val === 'จ่ายเงินสด') return { bg: '#dbeafe', color: '#1d4ed8' };
+  if (val === 'จ่ายครอบคลุมแล้ว' || val === 'จ่ายรอบอื่นแล้ว') {
+    return { bg: '#e0e7ff', color: '#3730a3' };
+  }
+  if (val === 'จ่ายบางส่วน') return { bg: '#ffedd5', color: '#9a3412' };
+  if (val === 'ยังไม่จ่าย' || val === 'รอโอน') return { bg: '#fef3c7', color: '#b45309' };
+  return null;
+};
+
 // สร้างรูปภาพสลิป/ข้อมูลเงินเดือนของพนักงานรายบุคคล คืนค่าเป็น { dataUrl, fileName }
 export const generateEmployeePayslipDataUrl = ({
   shopName = 'สาขาหลัก',
   emp,
   paidData,
+  overlapInfo = null,
   periodText,
   selectedMonth
 }) => {
@@ -173,6 +432,9 @@ export const generateEmployeePayslipDataUrl = ({
   const advanceVal = paidData ? paidData.advanceDeduction : emp.advanceDeduction || 0;
   const netVal = paidData ? paidData.finalNet : emp.netSalary || 0;
   const isPaid = Boolean(paidData);
+  const isCash = isPaid && paidData.paymentMethod === 'cash';
+  const isCoveredByOther = !isPaid && overlapInfo?.status === 'covered';
+  const isPartialOverlap = !isPaid && overlapInfo?.status === 'partial';
 
   // พื้นหลังนอกการ์ด
   ctx.fillStyle = '#f8fafc';
@@ -190,19 +452,43 @@ export const generateEmployeePayslipDataUrl = ({
   ctx.fillStyle = '#15803d';
   ctx.fillRect(cardMargin, cardMargin, width - cardMargin * 2, headerHeight);
 
-  // ป้ายสถานะมุมขวาบน
-  const badgeW = 216;
+  // ป้ายสถานะมุมขวาบน (ปรับความกว้างตามข้อความอัตโนมัติ)
+  const badgeLabel = isPaid
+    ? isCash
+      ? '✓ จ่ายเงินสดแล้ว'
+      : '✓ โอนจ่ายแล้ว'
+    : isCoveredByOther
+    ? 'จ่ายรอบอื่นแล้ว'
+    : isPartialOverlap
+    ? 'จ่ายบางส่วนแล้ว'
+    : 'ยังไม่จ่าย';
+  ctx.font = 'bold 24px -apple-system, BlinkMacSystemFont, sans-serif';
+  const badgeTextW = ctx.measureText(badgeLabel).width;
+  const badgeW = Math.max(200, Math.ceil(badgeTextW + 44));
   const badgeH = 50;
   const badgeX = innerRight - badgeW;
   const badgeY = cardMargin + 32;
-  ctx.fillStyle = isPaid ? '#bbf7d0' : '#fef3c7';
+  ctx.fillStyle = isPaid
+    ? isCash
+      ? '#dbeafe'
+      : '#bbf7d0'
+    : isCoveredByOther
+    ? '#e0e7ff'
+    : isPartialOverlap
+    ? '#ffedd5'
+    : '#fef3c7';
   ctx.fillRect(badgeX, badgeY, badgeW, badgeH);
 
-  const badgeLabel = isPaid ? '✓ โอนจ่ายแล้ว' : 'รอโอนจ่าย';
-  ctx.fillStyle = isPaid ? '#14532d' : '#92400e';
-  ctx.font = 'bold 24px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillStyle = isPaid
+    ? isCash
+      ? '#1e40af'
+      : '#14532d'
+    : isCoveredByOther
+    ? '#3730a3'
+    : isPartialOverlap
+    ? '#9a3412'
+    : '#92400e';
   ctx.textAlign = 'left';
-  const badgeTextW = ctx.measureText(badgeLabel).width;
   ctx.fillText(badgeLabel, badgeX + (badgeW - badgeTextW) / 2, badgeY + 34);
 
   // ชื่อเอกสาร & ร้าน
@@ -368,34 +654,76 @@ export const generateEmployeePayslipDataUrl = ({
   ctx.font = 'bold 27px -apple-system, BlinkMacSystemFont, sans-serif';
   drawRightTextSafe(ctx, advFormatted, innerRight, y, 300);
 
-  // กล่องสรุปยอดรับสุทธิ
+  // กล่องสรุปยอดรับสุทธิ (แยกสีตามวิธีจ่าย / สถานะทับซ้อน)
   y += 54;
   const netBoxH = 140;
-  ctx.fillStyle = '#ecfdf5';
+  const boxColors = isCash
+    ? { bg: '#eff6ff', stroke: '#2563eb', title: '#1e40af', sub: '#1d4ed8', val: '#1d4ed8' }
+    : isCoveredByOther
+    ? { bg: '#eef2ff', stroke: '#4f46e5', title: '#312e81', sub: '#4338ca', val: '#4338ca' }
+    : isPartialOverlap
+    ? { bg: '#fff7ed', stroke: '#ea580c', title: '#9a3412', sub: '#c2410c', val: '#c2410c' }
+    : { bg: '#ecfdf5', stroke: '#15803d', title: '#065f46', sub: '#047857', val: '#15803d' };
+
+  ctx.fillStyle = boxColors.bg;
   ctx.fillRect(innerLeft, y, innerWidth, netBoxH);
-  ctx.strokeStyle = '#15803d';
+  ctx.strokeStyle = boxColors.stroke;
   ctx.lineWidth = 3;
   ctx.strokeRect(innerLeft, y, innerWidth, netBoxH);
 
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#065f46';
-  ctx.font = 'bold 28px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText('ยอดรับสุทธิ', innerLeft + 34, y + 58);
-  ctx.font = '23px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillStyle = '#047857';
-  ctx.fillText(`ประจำเดือน ${selectedMonth}`, innerLeft + 34, y + 98);
-
+  // วัดขนาดตัวเลขยอดสุทธิก่อน เพื่อกันข้อความด้านซ้ายชนกัน
   const netFormatted = `฿${Number(netVal).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2
   })}`;
   let netFontSize = 46;
   ctx.font = `bold ${netFontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
-  while (ctx.measureText(netFormatted).width > innerWidth - 310 && netFontSize > 28) {
+  while (ctx.measureText(netFormatted).width > innerWidth - 380 && netFontSize > 28) {
     netFontSize -= 2;
     ctx.font = `bold ${netFontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
   }
-  ctx.fillStyle = '#15803d';
+  const netTextW = ctx.measureText(netFormatted).width;
+  const leftMaxW = Math.max(200, innerWidth - netTextW - 96);
+
+  const overlapLabels = (overlapInfo?.overlapRecords || [])
+    .map((r) => r.periodLabel)
+    .filter(Boolean)
+    .join(', ');
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = boxColors.title;
+  ctx.font = 'bold 28px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillText(
+    fitText(
+      ctx,
+      isPaid
+        ? isCash
+          ? 'ยอดรับสุทธิ (เงินสด)'
+          : 'ยอดรับสุทธิ (โอนแล้ว)'
+        : isCoveredByOther
+        ? 'ยอดช่วงนี้ (จ่ายรอบอื่นแล้ว)'
+        : isPartialOverlap
+        ? 'ยอดช่วงนี้ (จ่ายบางส่วนแล้ว)'
+        : 'ยอดรับสุทธิ',
+      leftMaxW
+    ),
+    innerLeft + 34,
+    y + 58
+  );
+
+  ctx.font = '22px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillStyle = boxColors.sub;
+  const netSubText = isPaid
+    ? isCash
+      ? `ประจำเดือน ${selectedMonth}  •  วิธีจ่าย: เงินสด`
+      : `ประจำเดือน ${selectedMonth}  •  วิธีจ่าย: โอนเงิน`
+    : (isCoveredByOther || isPartialOverlap) && overlapLabels
+    ? `รวม/ทับซ้อนกับรอบ: ${overlapLabels}`
+    : `ประจำเดือน ${selectedMonth}`;
+  ctx.fillText(fitText(ctx, netSubText, leftMaxW), innerLeft + 34, y + 98);
+
+  ctx.font = `bold ${netFontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
+  ctx.fillStyle = boxColors.val;
   drawRightTextSafe(ctx, netFormatted, innerRight - 34, y + 86, innerWidth - 290);
 
   // วันที่ออกเอกสารด้านล่าง
@@ -452,11 +780,11 @@ export const exportPayrollTableImage = async ({
   ctx.fillStyle = '#ffffff';
   ctx.font = 'bold 27px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText(title, padding + 26, padding + 44);
+  ctx.fillText(fitText(ctx, title, tableWidth - 52), padding + 26, padding + 44);
 
   ctx.fillStyle = '#dcfce7';
   ctx.font = '20px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText(subtitle, padding + 26, padding + 78);
+  ctx.fillText(fitText(ctx, subtitle, tableWidth - 52), padding + 26, padding + 78);
 
   const tableTop = padding + headerAreaHeight;
 
@@ -472,9 +800,11 @@ export const exportPayrollTableImage = async ({
 
     ctx.fillStyle = '#1e293b';
     ctx.font = 'bold 18px -apple-system, BlinkMacSystemFont, sans-serif';
-    if (idx <= 1) {
+    if (h === 'สถานะ') {
+      drawCenteredTextSafe(ctx, h, currentX, w, tableTop + 37, w - 24);
+    } else if (idx <= 1) {
       ctx.textAlign = 'left';
-      ctx.fillText(h, currentX + 14, tableTop + 37);
+      ctx.fillText(fitText(ctx, h, w - 24), currentX + 14, tableTop + 37);
     } else {
       drawRightTextSafe(ctx, h, currentX + w - 14, tableTop + 37, w - 24);
     }
@@ -483,34 +813,42 @@ export const exportPayrollTableImage = async ({
 
   rows.forEach((row, rIdx) => {
     const y = tableTop + rowHeight * (rIdx + 1);
-    ctx.fillStyle = rIdx % 2 === 0 ? '#ffffff' : '#f8fafc';
-    ctx.fillRect(padding, y, tableWidth, rowHeight);
-
     let x = padding;
     row.forEach((cell, cIdx) => {
       const w = colWidths[cIdx];
+      const cellStr = String(cell ?? '-');
+      const statusStyle = getStatusStyle(cellStr);
+
+      ctx.fillStyle = statusStyle ? statusStyle.bg : rIdx % 2 === 0 ? '#ffffff' : '#f8fafc';
+      ctx.fillRect(x, y, w, rowHeight);
+
       ctx.strokeStyle = '#cbd5e1';
       ctx.lineWidth = 1.5;
       ctx.strokeRect(x, y, w, rowHeight);
 
-      const cellStr = String(cell ?? '-');
-      ctx.fillStyle =
-        cIdx === row.length - 1
-          ? '#15803d'
-          : cellStr.startsWith('-') && cellStr.length > 1
-          ? '#dc2626'
-          : cellStr.startsWith('+') && cellStr.length > 1
-          ? '#15803d'
-          : '#334155';
-      ctx.font =
-        cIdx === 1 || cIdx === row.length - 1
-          ? 'bold 18px -apple-system, BlinkMacSystemFont, sans-serif'
-          : '18px -apple-system, BlinkMacSystemFont, sans-serif';
-      if (cIdx <= 1) {
-        ctx.textAlign = 'left';
-        ctx.fillText(fitText(ctx, cellStr, w - 24), x + 14, y + 37);
+      if (statusStyle) {
+        ctx.fillStyle = statusStyle.color;
+        ctx.font = 'bold 18px -apple-system, BlinkMacSystemFont, sans-serif';
+        drawCenteredTextSafe(ctx, cellStr, x, w, y + 37, w - 24);
       } else {
-        drawRightTextSafe(ctx, cellStr, x + w - 14, y + 37, w - 24);
+        ctx.fillStyle =
+          cIdx === row.length - 1
+            ? '#15803d'
+            : cellStr.startsWith('-') && cellStr.length > 1
+            ? '#dc2626'
+            : cellStr.startsWith('+') && cellStr.length > 1
+            ? '#15803d'
+            : '#334155';
+        ctx.font =
+          cIdx === 1 || cIdx === row.length - 1
+            ? 'bold 18px -apple-system, BlinkMacSystemFont, sans-serif'
+            : '18px -apple-system, BlinkMacSystemFont, sans-serif';
+        if (cIdx <= 1) {
+          ctx.textAlign = 'left';
+          ctx.fillText(fitText(ctx, cellStr, w - 24), x + 14, y + 37);
+        } else {
+          drawRightTextSafe(ctx, cellStr, x + w - 14, y + 37, w - 24);
+        }
       }
       x += w;
     });
@@ -533,7 +871,7 @@ export const exportPayrollTableImage = async ({
       const cellStr = String(cell ?? '');
       if (cIdx <= 1) {
         ctx.textAlign = 'left';
-        ctx.fillText(cellStr, fx + 14, fy + 42);
+        ctx.fillText(fitText(ctx, cellStr, w - 24), fx + 14, fy + 42);
       } else {
         drawRightTextSafe(ctx, cellStr, fx + w - 14, fy + 42, w - 24);
       }

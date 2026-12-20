@@ -161,7 +161,7 @@ export default function EmployeeHomeTab({
             <div className="min-w-0">
               <span className="text-[10px] sm:text-xs text-gray-400 font-medium block truncate">เวลาเข้างาน</span>
               <span className="font-bold text-gray-800 font-mono text-xs sm:text-sm block truncate">
-                {todayEntry ? formatTimeOnly(todayEntry.created_at) : '--:-- น.'}
+                {todayEntry ? formatTimeOnly(todayEntry.clock_in || todayEntry.created_at) : '--:-- น.'}
               </span>
             </div>
           </div>
@@ -173,7 +173,7 @@ export default function EmployeeHomeTab({
             <div className="min-w-0">
               <span className="text-[10px] sm:text-xs text-gray-400 font-medium block truncate">เวลาออกงาน</span>
               <span className="font-bold text-gray-800 font-mono text-xs sm:text-sm block truncate">
-                {todayEntry?.check_out ? formatTimeOnly(todayEntry.check_out) : '--:-- น.'}
+                {todayEntry?.clock_out ? formatTimeOnly(todayEntry.clock_out) : '--:-- น.'}
               </span>
             </div>
           </div>

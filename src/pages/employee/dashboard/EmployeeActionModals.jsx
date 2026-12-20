@@ -73,8 +73,8 @@ export default function EmployeeActionModals({
 
   // แปลงรายการลงเวลาของพนักงานพร้อมคำนวณสายและชั่วโมงทำงาน
   const processedAttendance = attendanceHistory.map((entry) => {
-    const checkInTime = entry.created_at || entry.clock_in || entry.check_in;
-    const checkOutTime = entry.check_out || entry.clock_out || null;
+    const checkInTime = entry.clock_in || entry.created_at;
+    const checkOutTime = entry.clock_out || null;
     const workDate = toLocalDateStr(checkInTime);
     const daySched = attendanceSchedulesMap[workDate];
     const effectiveStart =
@@ -332,7 +332,7 @@ export default function EmployeeActionModals({
                           </span>
                           {!item.isIncomplete && (
                             <span className="text-gray-400 font-sans text-[10px]">
-                              • {item.hoursWorked} ชม.
+- {item.hoursWorked} ชม.
                             </span>
                           )}
                         </div>

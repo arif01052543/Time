@@ -427,6 +427,7 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
         const payload = {
           user_id: currentUser.id,
           created_at: now,
+          clock_in: now,
           status: clockStatus
         };
         if (photoUrl) payload.check_in_photo = photoUrl;
@@ -444,22 +445,26 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
             : 'ระบบได้บันทึกเวลาเข้างานของคุณเรียบร้อยแล้ว',
           'success'
         );
-      } else if (!todayEntry.check_out) {
-        const updatePayload = { check_out: now };
+      } else if (!todayEntry.clock_out) {
+        const updatePayload = { clock_out: now };
         if (photoUrl) updatePayload.check_out_photo = photoUrl;
 
-        const { error } = await supabase
+        const { data: updatedRows, error } = await supabase
           .from('time_entries')
           .update(updatePayload)
-          .eq('id', todayEntry.id);
+          .eq('id', todayEntry.id)
+          .select('id, clock_out');
         if (error) throw error;
+        if (!updatedRows || updatedRows.length === 0) {
+          throw new Error('ไม่สามารถอัปเดตเวลาออกงานได้ (ไม่พบรายการหรือติดสิทธิ์ RLS)');
+        }
 
         showAlert('ลงเวลาออกงานสำเร็จ', 'ระบบได้บันทึกเวลาออกงานเรียบร้อยแล้ว ขอบคุณสำหรับวันนี้ครับ!', 'success');
       } else {
         showAlert('แจ้งเตือน', 'คุณได้ลงเวลาออกงานของวันนี้ไปเรียบร้อยแล้ว', 'warning');
       }
 
-      fetchTodayAttendance();
+      await fetchTodayAttendance();
     } catch (err) {
       showAlert('เกิดข้อผิดพลาดในการลงเวลา', err.message, 'error');
     } finally {
@@ -489,7 +494,7 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
       return;
     }
 
-    if (todayEntry?.check_out) {
+    if (todayEntry?.clock_out) {
       showAlert('แจ้งเตือน', 'คุณได้ลงเวลาออกงานของวันนี้ไปเรียบร้อยแล้ว', 'warning');
       return;
     }
@@ -634,7 +639,7 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
   };
 
   const isCheckedIn = !!todayEntry;
-  const isCheckedOut = !!todayEntry?.check_out;
+  const isCheckedOut = !!todayEntry?.clock_out;
   const displayShopName = shopInfo?.shop_name || 'กำลังโหลดชื่อร้าน...';
 
   if (activeTab === 'payroll') {

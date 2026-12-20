@@ -2,14 +2,20 @@ import React, { useState, useEffect } from 'react';
 import { supabase, setActiveShopId } from '../../services/supabaseClient';
 import {
   ArrowLeft, Calendar, Clock, CheckCircle2,
-  Banknote, FileText, X, ChevronDown, ChevronUp,
-  Home, Wallet, User, ChevronRight, FileCheck, Eye, Download, TrendingUp
+  Banknote, CreditCard, FileText, X, ChevronDown, ChevronUp,
+  Home, Wallet, User, ChevronRight, FileCheck, Eye, Download,
+  TrendingUp, Layers, AlertTriangle
 } from 'lucide-react';
 import {
+  PAYROLL_PERIOD_OPTIONS,
   calculateLateMinutes,
   calculateEntryHours,
   toLocalDateStr,
   formatThaiDate,
+  getPeriodLabel,
+  getPeriodDateStrings,
+  getMonthsInRange,
+  analyzePayrollCoverage,
   generateEmployeePayslipDataUrl,
   downloadDataUrl
 } from '../admin/payroll/payrollHelpers';
@@ -18,28 +24,90 @@ import PayslipImagePreviewModal from '../admin/payroll/PayslipImagePreviewModal'
 // แคชข้อมูลชั่วคราวในหน่วยความจำ เพื่อให้เปิดหน้าหรือสลับแท็บกลับมาแสดงผลได้ทันที
 const empPayrollCache = {};
 
+// อ่านและจำรอบการจ่ายเงินล่าสุดแยกตามพนักงานและร้าน (ไม่จำรอบกำหนดเองเพื่อกันเผลอใช้วันที่เก่า)
+const getEmpPeriodStorageKey = (userId, shopId) =>
+  `payroll_last_period_emp_${userId || 'unknown'}_${shopId || 'all'}`;
+
+const readSavedEmpPeriod = (userId, shopId) => {
+  if (!userId || typeof window === 'undefined') return '';
+  try {
+    const saved = window.localStorage.getItem(getEmpPeriodStorageKey(userId, shopId));
+    if (saved && PAYROLL_PERIOD_OPTIONS.some((p) => p.key === saved && p.key !== 'custom')) {
+      return saved;
+    }
+  } catch {}
+  return '';
+};
+
+const saveEmpPeriod = (userId, shopId, period) => {
+  if (!userId || !period || period === 'custom' || typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(getEmpPeriodStorageKey(userId, shopId), period);
+  } catch {}
+};
+
+// คืนค่าเดือนก่อนหน้า (YYYY-MM) เพื่อรองรับช่วงวันที่กำหนดเองที่พาดข้ามเดือน
+const getPrevMonthStr = (dateStr) => {
+  if (!dateStr || dateStr.length < 7) return '';
+  const [y, m] = dateStr.slice(0, 7).split('-').map(Number);
+  const prev = new Date(y, m - 2, 1);
+  return `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const RELATION_RANK = { exact: 0, covered: 1, partial: 2, other: 3 };
+
+const getRelationBadge = (relation) => {
+  if (relation === 'exact') {
+    return {
+      text: 'ตรงงวดที่ดู',
+      className: 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+    };
+  }
+  if (relation === 'covered') {
+    return {
+      text: 'ครอบคลุมช่วงนี้',
+      className: 'bg-indigo-100 text-indigo-800 border border-indigo-200'
+    };
+  }
+  if (relation === 'partial') {
+    return {
+      text: 'ทับซ้อนบางวัน',
+      className: 'bg-orange-100 text-orange-800 border border-orange-200'
+    };
+  }
+  return {
+    text: 'รอบอื่นในเดือนนี้',
+    className: 'bg-gray-200/80 text-gray-700 border border-gray-300'
+  };
+};
+
 export default function EmployeePayroll({ currentUser, selectedBranch, onBack, onTabChange }) {
   const [loading, setLoading] = useState(true);
   const [shopInfo, setShopInfo] = useState(selectedBranch || currentUser?.shops || null);
-
-  const periodOptions = [
-    { value: 'full', label: 'เต็มเดือน (1 - สิ้นเดือน)' },
-    { value: 'half1', label: 'งวดแรก (วันที่ 1 - 15)' },
-    { value: 'half2', label: 'งวดหลัง (16 - สิ้นเดือน)' },
-    { value: 'week1', label: 'ราย 7 วัน: งวดที่ 1 (1 - 7)' },
-    { value: 'week2', label: 'ราย 7 วัน: งวดที่ 2 (8 - 14)' },
-    { value: 'week3', label: 'ราย 7 วัน: งวดที่ 3 (15 - 21)' },
-    { value: 'week4', label: 'ราย 7 วัน: งวดที่ 4 (22 - สิ้นเดือน)' },
-    { value: 'custom', label: 'กำหนดช่วงวันที่เอง' }
-  ];
-
-  const periodLabelMap = Object.fromEntries(periodOptions.map((p) => [p.value, p.label]));
 
   const [selectedMonth, setSelectedMonth] = useState(() => {
     const now = new Date();
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
   });
-  const [selectedPeriod, setSelectedPeriod] = useState('full');
+
+  const isPartTime = currentUser?.employment_type === 'part_time';
+  const targetShopId = selectedBranch?.id || currentUser?.shop_id || shopInfo?.id;
+  const periodScopeKey = `${currentUser?.id || ''}_${targetShopId || 'all'}`;
+
+  const [periodState, setPeriodState] = useState(() => ({
+    scopeKey: periodScopeKey,
+    period: readSavedEmpPeriod(currentUser?.id, targetShopId)
+  }));
+  const selectedPeriod =
+    periodState.scopeKey === periodScopeKey
+      ? periodState.period
+      : readSavedEmpPeriod(currentUser?.id, targetShopId);
+
+  const setSelectedPeriod = (nextPeriod) => {
+    const value = typeof nextPeriod === 'function' ? nextPeriod(selectedPeriod) : nextPeriod;
+    setPeriodState({ scopeKey: periodScopeKey, period: value });
+    saveEmpPeriod(currentUser?.id, targetShopId, value);
+  };
 
   const [customStartDate, setCustomStartDate] = useState(() => {
     const now = new Date();
@@ -53,8 +121,9 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
   const [showPeriodDropdown, setShowPeriodDropdown] = useState(false);
 
-  const isPartTime = currentUser?.employment_type === 'part_time';
-  const targetShopId = selectedBranch?.id || currentUser?.shop_id || shopInfo?.id;
+  const currentPeriodLabel = selectedPeriod
+    ? PAYROLL_PERIOD_OPTIONS.find((p) => p.key === selectedPeriod)?.label || 'เลือกรอบการจ่ายเงิน...'
+    : 'เลือกรอบการจ่ายเงิน...';
 
   const handleMonthChange = (newMonth) => {
     setSelectedMonth(newMonth);
@@ -94,14 +163,18 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
   const [otAmount, setOtAmount] = useState(0);
   const [showOtDetails, setShowOtDetails] = useState(true);
 
-  // ตัวเลขสรุปยอดเงิน
+  // ตัวเลขสรุปยอดเงิน (แยกโอน / เงินสด) + ผลการตรวจความทับซ้อนของงวด
   const [grossSalary, setGrossSalary] = useState(0);
   const [totalNetSalary, setTotalNetSalary] = useState(0);
   const [totalPaidAmount, setTotalPaidAmount] = useState(0);
+  const [totalPaidTransfer, setTotalPaidTransfer] = useState(0);
+  const [totalPaidCash, setTotalPaidCash] = useState(0);
   const [remainingUnpaid, setRemainingUnpaid] = useState(0);
+  const [payrollCoverage, setPayrollCoverage] = useState(null);
 
-  // ข้อมูลสลิปโอนเงินจากแอดมิน & พรีวิวรูปสลิป
+  // ข้อมูลหลักฐานการจ่ายเงิน (exactSlips = ตรงรอบ, displaySlips = ทั้งเดือน + รอบที่ทับซ้อน)
   const [paidSlips, setPaidSlips] = useState([]);
+  const [displaySlips, setDisplaySlips] = useState([]);
   const [selectedSlip, setSelectedSlip] = useState(null);
   const [showSlipModal, setShowSlipModal] = useState(false);
   const [previewSlipData, setPreviewSlipData] = useState(null);
@@ -161,7 +234,11 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       setActiveShopId(targetShopId);
     }
 
-    fetchEmployeePayrollData();
+    if (!selectedPeriod) {
+      fetchMonthSlipsOnly();
+    } else {
+      fetchEmployeePayrollData();
+    }
 
     const channel = supabase
       .channel(`employee_payroll_realtime_${currentUser.id}`)
@@ -174,7 +251,8 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
           filter: `user_id=eq.${currentUser.id}`
         },
         () => {
-          fetchEmployeePayrollData(true);
+          if (!selectedPeriod) fetchMonthSlipsOnly();
+          else fetchEmployeePayrollData(true);
         }
       )
       .on(
@@ -186,7 +264,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
           filter: `user_id=eq.${currentUser.id}`
         },
         () => {
-          fetchEmployeePayrollData(true);
+          if (selectedPeriod) fetchEmployeePayrollData(true);
         }
       )
       .subscribe();
@@ -218,9 +296,96 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
     setOtAmount(summary.otAmount || 0);
     setGrossSalary(summary.grossSalary);
     setTotalNetSalary(summary.totalNetSalary);
-    setPaidSlips(summary.paidSlips);
-    setTotalPaidAmount(summary.totalPaidAmount);
+    setPaidSlips(summary.paidSlips || []);
+    setDisplaySlips(summary.displaySlips || []);
+    setPayrollCoverage(summary.payrollCoverage || null);
+    setTotalPaidAmount(summary.totalPaidAmount || 0);
+    setTotalPaidTransfer(summary.totalPaidTransfer || 0);
+    setTotalPaidCash(summary.totalPaidCash || 0);
     setRemainingUnpaid(summary.remainingUnpaid);
+  };
+
+  // เมื่อยังไม่เลือกรอบจ่าย ดึงเฉพาะหลักฐานการจ่ายของเดือนที่เลือกมาแสดงรอไว้ก่อน
+  const fetchMonthSlipsOnly = async () => {
+    if (!currentUser?.id || !selectedMonth) return;
+    if (targetShopId) {
+      setActiveShopId(targetShopId);
+    }
+    setLoading(true);
+    try {
+      let q = supabase
+        .from('payrolls')
+        .select('id, month, period, gross_amount, ot_amount, late_penalty, advance_deduction, net_amount, payment_method, created_at')
+        .eq('user_id', currentUser.id)
+        .eq('month', selectedMonth)
+        .order('created_at', { ascending: false });
+      if (targetShopId) q = q.eq('shop_id', targetShopId);
+
+      let res = await q;
+      if (res.error) {
+        const errMsg = String(res.error.message || '').toLowerCase();
+        const isMissingColError =
+          errMsg.includes('ot_amount') ||
+          errMsg.includes('payment_method') ||
+          res.error.code === '42703' ||
+          res.error.code === 'PGRST204';
+
+        if (isMissingColError) {
+          let fallbackRes = null;
+
+          if (!errMsg.includes('ot_amount')) {
+            let q2 = supabase
+              .from('payrolls')
+              .select('id, month, period, gross_amount, ot_amount, late_penalty, advance_deduction, net_amount, created_at')
+              .eq('user_id', currentUser.id)
+              .eq('month', selectedMonth)
+              .order('created_at', { ascending: false });
+            if (targetShopId) q2 = q2.eq('shop_id', targetShopId);
+            fallbackRes = await q2;
+          }
+
+          if ((!fallbackRes || fallbackRes.error) && !errMsg.includes('payment_method')) {
+            let q3 = supabase
+              .from('payrolls')
+              .select('id, month, period, gross_amount, late_penalty, advance_deduction, net_amount, payment_method, created_at')
+              .eq('user_id', currentUser.id)
+              .eq('month', selectedMonth)
+              .order('created_at', { ascending: false });
+            if (targetShopId) q3 = q3.eq('shop_id', targetShopId);
+            fallbackRes = await q3;
+          }
+
+          if (!fallbackRes || fallbackRes.error) {
+            let q4 = supabase
+              .from('payrolls')
+              .select('id, month, period, gross_amount, late_penalty, advance_deduction, net_amount, created_at')
+              .eq('user_id', currentUser.id)
+              .eq('month', selectedMonth)
+              .order('created_at', { ascending: false });
+            if (targetShopId) q4 = q4.eq('shop_id', targetShopId);
+            res = await q4;
+          } else {
+            res = fallbackRes;
+          }
+        }
+      }
+
+      const rows = res.error ? [] : res.data || [];
+      const annotated = rows.map((item) => ({
+        ...item,
+        payment_method: item.payment_method === 'cash' ? 'cash' : 'transfer',
+        periodLabel: getPeriodLabel(item.period),
+        relation: null
+      }));
+      setPaidSlips([]);
+      setDisplaySlips(annotated);
+      setPayrollCoverage(null);
+    } catch (err) {
+      console.error('Error fetching monthly slips:', err);
+      setDisplaySlips([]);
+    } finally {
+      setLoading(false);
+    }
   };
 
   const fetchEmployeePayrollData = async (forceRefresh = false) => {
@@ -244,6 +409,11 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       const endIso = end.toISOString();
       const startDateStr = toLocalDateStr(startIso);
       const endDateStr = toLocalDateStr(endIso);
+
+      // ดึง payrolls ทั้งเดือน + เดือนก่อนหน้า 1 เดือน (กันช่วงกำหนดเองข้ามเดือนหลุด)
+      const monthsInRange = getMonthsInRange(startDateStr, endDateStr, selectedMonth);
+      const prevMonth = getPrevMonthStr(startDateStr);
+      const queryMonths = Array.from(new Set([...(prevMonth ? [prevMonth] : []), ...monthsInRange]));
 
       let schedQuery = supabase
         .from('employee_schedules')
@@ -289,13 +459,13 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         .order('created_at', { ascending: true });
       if (targetShopId) otQuery = otQuery.eq('shop_id', targetShopId);
 
-      // ไม่ดึง transfer_slip_url (รูปขนาดใหญ่) ออกมาตอนโหลดหน้าแรก ค่อยดึงตอนกดดูสลิป
+      // ไม่กรอง period เพื่อให้ตรวจช่วงวันที่ทับซ้อน และแสดงหลักฐานการจ่ายทั้งเดือนให้พนักงานเห็นตลอด
+      // ไม่ดึง transfer_slip_url (รูปขนาดใหญ่) ออกมาตอนโหลดหน้าแรก ค่อยดึงตอนกดดูหลักฐาน
       let slipQuery = supabase
         .from('payrolls')
-        .select('id, month, period, gross_amount, ot_amount, late_penalty, advance_deduction, net_amount, created_at')
+        .select('id, month, period, gross_amount, ot_amount, late_penalty, advance_deduction, net_amount, payment_method, created_at')
         .eq('user_id', currentUser.id)
-        .eq('month', selectedMonth)
-        .eq('period', periodKey)
+        .in('month', queryMonths)
         .order('created_at', { ascending: false });
       if (targetShopId) slipQuery = slipQuery.eq('shop_id', targetShopId);
 
@@ -314,23 +484,64 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       let slipRows = [];
       if (slipRes.error) {
         const errMsg = String(slipRes.error.message || '').toLowerCase();
-        if (errMsg.includes('ot_amount') || slipRes.error.code === '42703') {
-          let fallbackSlipQuery = supabase
-            .from('payrolls')
-            .select('id, month, period, gross_amount, late_penalty, advance_deduction, net_amount, created_at')
-            .eq('user_id', currentUser.id)
-            .eq('month', selectedMonth)
-            .eq('period', periodKey)
-            .order('created_at', { ascending: false });
-          if (targetShopId) fallbackSlipQuery = fallbackSlipQuery.eq('shop_id', targetShopId);
-          const fallbackSlipRes = await fallbackSlipQuery;
-          if (!fallbackSlipRes.error) slipRows = fallbackSlipRes.data || [];
+        const isMissingColError =
+          errMsg.includes('ot_amount') ||
+          errMsg.includes('payment_method') ||
+          slipRes.error.code === '42703' ||
+          slipRes.error.code === 'PGRST204';
+
+        if (isMissingColError) {
+          let fallbackSlipRes = null;
+
+          // กรณีขาด payment_method อย่างเดียว ลองดึงแบบมี ot_amount
+          if (!errMsg.includes('ot_amount')) {
+            let q = supabase
+              .from('payrolls')
+              .select('id, month, period, gross_amount, ot_amount, late_penalty, advance_deduction, net_amount, created_at')
+              .eq('user_id', currentUser.id)
+              .in('month', queryMonths)
+              .order('created_at', { ascending: false });
+            if (targetShopId) q = q.eq('shop_id', targetShopId);
+            fallbackSlipRes = await q;
+          }
+
+          // กรณีขาด ot_amount อย่างเดียว ลองดึงแบบมี payment_method
+          if ((!fallbackSlipRes || fallbackSlipRes.error) && !errMsg.includes('payment_method')) {
+            let q = supabase
+              .from('payrolls')
+              .select('id, month, period, gross_amount, late_penalty, advance_deduction, net_amount, payment_method, created_at')
+              .eq('user_id', currentUser.id)
+              .in('month', queryMonths)
+              .order('created_at', { ascending: false });
+            if (targetShopId) q = q.eq('shop_id', targetShopId);
+            fallbackSlipRes = await q;
+          }
+
+          // กรณีขาดทั้ง 2 คอลัมน์ หรือลองแล้วติด error อีก -> ถอยกลับไปคอลัมน์พื้นฐาน
+          if (!fallbackSlipRes || fallbackSlipRes.error) {
+            let q = supabase
+              .from('payrolls')
+              .select('id, month, period, gross_amount, late_penalty, advance_deduction, net_amount, created_at')
+              .eq('user_id', currentUser.id)
+              .in('month', queryMonths)
+              .order('created_at', { ascending: false });
+            if (targetShopId) q = q.eq('shop_id', targetShopId);
+            const baseSlipRes = await q;
+            if (!baseSlipRes.error) slipRows = baseSlipRes.data || [];
+          } else {
+            slipRows = fallbackSlipRes.data || [];
+          }
         } else {
           throw slipRes.error;
         }
       } else {
         slipRows = slipRes.data || [];
       }
+
+      slipRows = slipRows.map((item) => ({
+        ...item,
+        payment_method: item.payment_method === 'cash' ? 'cash' : 'transfer'
+      }));
 
       const scheduleMap = {};
       (schedRes.data || []).forEach((s) => {
@@ -378,7 +589,27 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       const penalty = Number((totalLateMins * penaltyRate).toFixed(2));
       const net = Math.max(0, Number((gross + totalOt - penalty - totalAdv).toFixed(2)));
 
-      const paidSum = slipRows.reduce((sum, item) => sum + Number(item.net_amount || 0), 0);
+      // วิเคราะห์ความทับซ้อนของรายการจ่ายเทียบกับงวดที่พนักงานกำลังเปิดดู
+      const coverage = analyzePayrollCoverage(
+        slipRows,
+        selectedMonth,
+        periodKey,
+        startDateStr,
+        endDateStr
+      );
+
+      // แสดงสลิปทั้งหมดของเดือนที่เลือก + สลิปเดือนอื่นที่ทับซ้อนช่วงวันที่นี้ (เรียงจากตรงงวด -> ครอบคลุม -> ทับซ้อน -> รอบอื่น)
+      const visibleSlips = coverage.allAnnotatedRecords
+        .filter((rec) => rec.relation !== 'other' || rec.month === selectedMonth)
+        .sort((a, b) => {
+          const rankDiff = (RELATION_RANK[a.relation] ?? 9) - (RELATION_RANK[b.relation] ?? 9);
+          if (rankDiff !== 0) return rankDiff;
+          return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+        });
+
+      const paidTransferSum = coverage.exactTransferTotal;
+      const paidCashSum = coverage.exactCashTotal;
+      const paidSum = coverage.exactTotal;
       const remaining = Math.max(0, Number((net - paidSum).toFixed(2)));
 
       const summary = {
@@ -393,8 +624,12 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         otAmount: totalOt,
         grossSalary: gross,
         totalNetSalary: net,
-        paidSlips: slipRows,
+        paidSlips: coverage.exactRecords,
+        displaySlips: visibleSlips,
+        payrollCoverage: coverage,
         totalPaidAmount: paidSum,
+        totalPaidTransfer: paidTransferSum,
+        totalPaidCash: paidCashSum,
         remainingUnpaid: remaining
       };
 
@@ -407,7 +642,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
     }
   };
 
-  // โหลดรูปสลิปโอนเงินเฉพาะตอนกดเปิดดูรายละเอียดใบนั้น
+  // โหลดรูปหลักฐานการจ่ายเฉพาะตอนกดเปิดดูรายละเอียดใบนั้น
   const handleOpenSlip = async (slip) => {
     setSelectedSlip(slip);
     setShowSlipModal(true);
@@ -424,12 +659,15 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
           setSelectedSlip((prev) =>
             prev && prev.id === slip.id ? { ...prev, transfer_slip_url: data.transfer_slip_url } : prev
           );
+          setDisplaySlips((prev) =>
+            prev.map((s) => (s.id === slip.id ? { ...s, transfer_slip_url: data.transfer_slip_url } : s))
+          );
           setPaidSlips((prev) =>
             prev.map((s) => (s.id === slip.id ? { ...s, transfer_slip_url: data.transfer_slip_url } : s))
           );
         }
       } catch (err) {
-        console.error('Error loading transfer slip image:', err);
+        console.error('Error loading payment proof image:', err);
       }
     }
   };
@@ -443,30 +681,30 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
     return `${d}/${m}/${y}`;
   };
 
-  const getSlipPeriodText = (periodCode) => {
-    if (!periodCode) return '';
-    if (periodLabelMap[periodCode]) return periodLabelMap[periodCode];
-    if (String(periodCode).startsWith('custom_')) {
-      const [, s, e] = String(periodCode).split('_');
-      if (s && e) return `${formatShortDate(s)} - ${formatShortDate(e)}`;
-      return 'กำหนดช่วงวันที่เอง';
-    }
-    return periodCode;
-  };
-
-  // สร้างและเปิดดูรูปสลิปเงินเดือนก่อนบันทึก (เหมือนฝั่งแอดมิน)
+  // สร้างและเปิดดูรูปสลิปเงินเดือนก่อนบันทึก (รองรับป้ายจ่ายรอบอื่น / จ่ายบางส่วน)
   const handlePreviewPayslipImage = (slipObj = null) => {
     const { start, end } = getDateRange();
-    const latestSlip = slipObj || paidSlips[0] || null;
-    const paidData = latestSlip
+    const targetSlip = slipObj || paidSlips[0] || null;
+    const paidData = targetSlip
       ? {
-          grossAmount: Number(latestSlip.gross_amount ?? grossSalary),
-          otAmount: Number(latestSlip.ot_amount ?? 0),
-          latePenalty: Number(latestSlip.late_penalty ?? latePenalty),
-          advanceDeduction: Number(latestSlip.advance_deduction ?? advanceAmount),
-          finalNet: Number(latestSlip.net_amount ?? totalNetSalary)
+          grossAmount: Number(targetSlip.gross_amount ?? grossSalary),
+          otAmount: Number(targetSlip.ot_amount ?? 0),
+          latePenalty: Number(targetSlip.late_penalty ?? latePenalty),
+          advanceDeduction: Number(targetSlip.advance_deduction ?? advanceAmount),
+          finalNet: Number(targetSlip.net_amount ?? totalNetSalary),
+          paymentMethod: targetSlip.payment_method === 'cash' ? 'cash' : 'transfer'
         }
       : null;
+
+    let periodText = `${formatDateDisplay(start)} – ${formatDateDisplay(end)}`;
+    let targetMonth = selectedMonth;
+    if (slipObj) {
+      const slipRange = getPeriodDateStrings(slipObj.month, slipObj.period);
+      if (slipRange) {
+        periodText = `${formatThaiDate(slipRange.startStr)} – ${formatThaiDate(slipRange.endStr)}`;
+      }
+      targetMonth = slipObj.month || selectedMonth;
+    }
 
     const generated = generateEmployeePayslipDataUrl({
       shopName: shopInfo?.shop_name || 'สาขาหลัก',
@@ -483,8 +721,9 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         netSalary: totalNetSalary
       },
       paidData,
-      periodText: `${formatDateDisplay(start)} – ${formatDateDisplay(end)}`,
-      selectedMonth
+      overlapInfo: slipObj ? null : payrollCoverage,
+      periodText,
+      selectedMonth: targetMonth
     });
 
     if (generated) {
@@ -496,6 +735,131 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
   };
 
   const rateVal = Number(currentUser?.salary_rate) || 0;
+  const isSelectedCash = selectedSlip?.payment_method === 'cash';
+  const coverageStatus = payrollCoverage?.status || 'none';
+  const isCoveredByOther = coverageStatus === 'covered';
+  const isPartialOverlap = coverageStatus === 'partial';
+  const overlapRecords = payrollCoverage?.overlapRecords || [];
+  const overlapTotal = payrollCoverage?.overlapTotal || 0;
+  const overlapTransferTotal = payrollCoverage?.overlapTransferTotal || 0;
+  const overlapCashTotal = payrollCoverage?.overlapCashTotal || 0;
+
+  const slipsSection = (
+    <div className="bg-white p-4 sm:p-5 rounded-3xl border border-gray-100 shadow-sm space-y-3">
+      <div className="flex items-center justify-between gap-2 border-b pb-2.5">
+        <h3 className="font-bold text-gray-800 text-xs sm:text-sm flex items-center space-x-1.5 min-w-0">
+          <FileText size={16} className="text-emerald-700 shrink-0" />
+          <span className="truncate">
+            {selectedPeriod
+              ? 'หลักฐานการจ่ายเงิน (เดือนนี้ & รอบที่เกี่ยวข้อง)'
+              : `หลักฐานการจ่ายเงินเดือน ${selectedMonth}`}
+          </span>
+        </h3>
+        <span className="text-[10px] font-bold text-gray-500 bg-gray-100 px-2 py-0.5 rounded-full shrink-0">
+          {displaySlips.length} ใบ
+        </span>
+      </div>
+
+      {displaySlips.length === 0 ? (
+        <div className="bg-gray-50 p-5 rounded-2xl border border-gray-100 text-center text-xs sm:text-sm text-gray-400">
+          ยังไม่มีหลักฐานการจ่ายเงินสำหรับเดือน {selectedMonth}
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {displaySlips.map((slip) => {
+            const isCash = slip.payment_method === 'cash';
+            const badge = slip.relation ? getRelationBadge(slip.relation) : null;
+            const isHighlighted =
+              slip.relation === 'exact' || slip.relation === 'covered';
+
+            return (
+              <div
+                key={slip.id}
+                onClick={() => handleOpenSlip(slip)}
+                className={`p-3.5 rounded-2xl border shadow-xs flex justify-between items-center gap-2 cursor-pointer transition group ${
+                  isCash
+                    ? isHighlighted
+                      ? 'bg-blue-50/40 border-blue-300 hover:bg-blue-50/80'
+                      : 'bg-gray-50/70 border-blue-200/70 hover:bg-blue-50/50'
+                    : slip.relation === 'covered'
+                    ? 'bg-indigo-50/40 border-indigo-300 hover:bg-indigo-50/80'
+                    : slip.relation === 'partial'
+                    ? 'bg-orange-50/40 border-orange-300 hover:bg-orange-50/70'
+                    : isHighlighted
+                    ? 'bg-emerald-50/40 border-emerald-300 hover:bg-emerald-50/80'
+                    : 'bg-gray-50/70 border-gray-200 hover:bg-emerald-50/40'
+                }`}
+              >
+                <div className="flex items-center space-x-3 min-w-0">
+                  <div
+                    className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                      isCash
+                        ? 'bg-blue-100 text-blue-700'
+                        : slip.relation === 'covered'
+                        ? 'bg-indigo-100 text-indigo-700'
+                        : 'bg-emerald-100 text-[#15803d]'
+                    }`}
+                  >
+                    {isCash ? <Banknote size={20} /> : <FileCheck size={20} />}
+                  </div>
+                  <div className="min-w-0 text-left">
+                    <div className="flex items-center flex-wrap gap-1 min-w-0">
+                      <h4
+                        className={`font-bold text-gray-800 text-xs sm:text-sm truncate ${
+                          isCash ? 'group-hover:text-blue-800' : 'group-hover:text-emerald-800'
+                        }`}
+                      >
+                        {isCash ? `ใบจ่ายเงินสด งวด ${slip.month}` : `สลิปโอนเงิน งวด ${slip.month}`}
+                      </h4>
+                      <span
+                        className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold shrink-0 ${
+                          isCash
+                            ? 'bg-blue-100 text-blue-700'
+                            : 'bg-emerald-100 text-emerald-700'
+                        }`}
+                      >
+                        {isCash ? 'เงินสด' : 'โอนเงิน'}
+                      </span>
+                      {badge && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold shrink-0 ${badge.className}`}
+                        >
+                          {badge.text}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[10px] sm:text-xs text-gray-600 font-medium truncate mt-0.5">
+                      รอบ: {slip.periodLabel || getPeriodLabel(slip.period)}
+                    </p>
+                    <p className="text-[10px] text-gray-400 truncate">
+                      {isCash ? 'จ่ายเงินสดแล้วเมื่อ' : 'โอนแล้วเมื่อ'}{' '}
+                      {new Date(slip.created_at).toLocaleDateString('th-TH')}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center space-x-1.5 shrink-0">
+                  <span
+                    className={`font-mono font-bold text-xs sm:text-sm ${
+                      isCash ? 'text-blue-700' : 'text-emerald-700'
+                    }`}
+                  >
+                    ฿{Number(slip.net_amount || 0).toFixed(2)}
+                  </span>
+                  <ChevronRight
+                    size={18}
+                    className={`text-gray-300 ${
+                      isCash ? 'group-hover:text-blue-600' : 'group-hover:text-emerald-600'
+                    }`}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <div className="min-h-screen w-full bg-gray-50 flex flex-col relative overflow-x-hidden">
@@ -521,8 +885,13 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
               <button
                 type="button"
-                onClick={() => handlePreviewPayslipImage()}
-                className="bg-white text-[#15803d] hover:bg-emerald-50 font-bold text-xs px-3 py-2 rounded-2xl flex items-center space-x-1.5 shadow-md transition active:scale-95 cursor-pointer shrink-0"
+                disabled={!selectedPeriod}
+                onClick={() => handlePreviewPayslipImage(null)}
+                className={`font-bold text-xs px-3 py-2 rounded-2xl flex items-center space-x-1.5 shadow-md transition shrink-0 ${
+                  !selectedPeriod
+                    ? 'bg-white/60 text-emerald-900/60 cursor-not-allowed'
+                    : 'bg-white text-[#15803d] hover:bg-emerald-50 active:scale-95 cursor-pointer'
+                }`}
               >
                 <Eye size={15} />
                 <span>รูปสลิปเงินเดือน</span>
@@ -544,31 +913,47 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
               <div className="relative min-w-0">
                 <button
+                  type="button"
                   onClick={() => setShowPeriodDropdown(!showPeriodDropdown)}
-                  className="w-full flex items-center justify-between bg-[#0b4822] px-3 py-2 rounded-xl text-white font-semibold border border-emerald-500/50 hover:bg-[#093d1c] transition cursor-pointer"
+                  className={`w-full flex items-center justify-between bg-[#0b4822] px-3 py-2 rounded-xl font-semibold border hover:bg-[#093d1c] transition cursor-pointer ${
+                    !selectedPeriod
+                      ? 'text-amber-100 border-amber-300/90'
+                      : 'text-white border-emerald-500/50'
+                  }`}
                 >
-                  <span className="truncate text-xs sm:text-sm">{periodLabelMap[selectedPeriod]}</span>
+                  <span className="truncate text-xs sm:text-sm">{currentPeriodLabel}</span>
                   <ChevronDown size={15} className="shrink-0 ml-1" />
                 </button>
 
                 {showPeriodDropdown && (
-                  <div className="absolute top-11 left-0 sm:left-auto sm:right-0 w-full sm:w-64 bg-[#1b4332] text-white rounded-2xl shadow-2xl overflow-hidden z-30 border border-emerald-500/40 py-1 text-xs sm:text-sm font-medium max-h-64 overflow-y-auto">
-                    {periodOptions.map((opt) => (
-                      <button
-                        key={opt.value}
-                        onClick={() => {
-                          setSelectedPeriod(opt.value);
-                          setShowPeriodDropdown(false);
-                        }}
-                        className={`w-full text-left px-3.5 py-2.5 transition cursor-pointer ${
-                          selectedPeriod === opt.value
-                            ? 'bg-[#2d6a4f] font-bold text-white'
-                            : 'text-emerald-100 hover:bg-[#2d6a4f]/50'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
+                  <div className="absolute top-11 left-0 sm:left-auto sm:right-0 w-full sm:w-72 bg-[#1b4332] text-white rounded-2xl shadow-2xl overflow-hidden z-30 border border-emerald-500/40 py-1.5 text-xs sm:text-sm font-medium max-h-72 overflow-y-auto text-left">
+                    {PAYROLL_PERIOD_OPTIONS.map((opt, idx) => {
+                      const showGroupHeader =
+                        idx === 0 || PAYROLL_PERIOD_OPTIONS[idx - 1].group !== opt.group;
+                      return (
+                        <React.Fragment key={opt.key}>
+                          {showGroupHeader && (
+                            <div className="px-3.5 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-emerald-300/80 border-t border-emerald-700/50 first:border-t-0">
+                              {opt.group}
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedPeriod(opt.key);
+                              setShowPeriodDropdown(false);
+                            }}
+                            className={`w-full text-left px-3.5 py-2 transition cursor-pointer ${
+                              selectedPeriod === opt.key
+                                ? 'bg-[#2d6a4f] font-bold text-white'
+                                : 'text-emerald-100 hover:bg-[#2d6a4f]/50'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        </React.Fragment>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -605,18 +990,50 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         {/* คอนเทนเนอร์หลักตรงกลาง */}
         <div className="max-w-3xl lg:max-w-5xl mx-auto p-4 sm:p-6 space-y-4 sm:space-y-6">
           {loading ? (
-            <div className="text-center py-16 text-xs sm:text-sm text-gray-400">กำลังคำนวณข้อมูลเงินเดือนตามช่วงเวลา...</div>
+            <div className="text-center py-16 text-xs sm:text-sm text-gray-400">
+              {selectedPeriod
+                ? 'กำลังคำนวณข้อมูลเงินเดือนตามช่วงเวลา...'
+                : 'กำลังโหลดหลักฐานการจ่ายเงิน...'}
+            </div>
+          ) : !selectedPeriod ? (
+            <div className="space-y-4">
+              <div className="bg-white rounded-3xl p-6 sm:p-8 shadow-sm border border-emerald-100 text-center space-y-3">
+                <div className="w-12 h-12 bg-emerald-50 text-[#15803d] rounded-2xl flex items-center justify-center mx-auto">
+                  <Calendar size={24} />
+                </div>
+                <div>
+                  <h2 className="font-extrabold text-gray-800 text-base sm:text-lg">
+                    กรุณาเลือกรอบการจ่ายเงิน
+                  </h2>
+                  <p className="text-xs sm:text-sm text-gray-500 mt-1">
+                    เลือกรอบที่ต้องการดูยอดคำนวณด้านบน (ระบบจะจำรอบที่เลือกล่าสุดให้อัตโนมัติ)
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPeriodDropdown(true)}
+                  className="px-5 py-2.5 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl text-xs sm:text-sm shadow-sm transition active:scale-95 cursor-pointer"
+                >
+                  เลือกรอบการจ่ายเงิน
+                </button>
+              </div>
+              {slipsSection}
+            </div>
           ) : (
             <>
-              {/* การ์ดแสดงยอดเงินรับสุทธิ และสถานะยอดโอน/ยังไม่โอน */}
+              {/* การ์ดแสดงยอดเงินรับสุทธิ และสถานะจ่ายแล้ว/ยังไม่จ่าย/จ่ายรอบอื่นครอบคลุม */}
               <div className="bg-white rounded-3xl p-4 sm:p-6 shadow-sm border border-emerald-100 relative overflow-hidden space-y-3.5">
                 <div className="text-center pt-1">
                   <p className="text-xs sm:text-sm text-gray-500 font-medium px-2">
                     {selectedPeriod === 'custom'
                       ? `ประมาณการเงินเดือนรับสุทธิ (${formatShortDate(customStartDate)} - ${formatShortDate(customEndDate)})`
-                      : `ประมาณการเงินเดือนรับสุทธิรอบ ${periodLabelMap[selectedPeriod]}`}
+                      : `ประมาณการเงินเดือนรับสุทธิรอบ ${currentPeriodLabel}`}
                   </p>
-                  <h2 className="text-3xl sm:text-4xl font-black text-[#15803d] font-mono mt-1 mb-1">
+                  <h2
+                    className={`text-3xl sm:text-4xl font-black font-mono mt-1 mb-1 ${
+                      isCoveredByOther ? 'text-indigo-700' : 'text-[#15803d]'
+                    }`}
+                  >
                     ฿{totalNetSalary.toFixed(2)}
                   </h2>
                   <p className="text-xs text-gray-400">
@@ -624,31 +1041,183 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                   </p>
                   {isPartTime && incompleteShifts > 0 && (
                     <p className="text-[11px] text-amber-600 font-semibold mt-1">
-                      มี {incompleteShifts} กะที่ยังไม่ได้ลงเวลาออกงาน (ยังไม่นำมานับชั่วโมง)
+                      • มี {incompleteShifts} กะที่ยังไม่ได้ลงเวลาออกงาน (ยังไม่นำมานับชั่วโมง)
                     </p>
                   )}
                 </div>
 
-                <div className="grid grid-cols-2 gap-2.5 sm:gap-3 pt-3 border-t border-gray-100 text-xs sm:text-sm">
-                  <div className="bg-emerald-50/70 p-3 rounded-2xl text-center border border-emerald-100 min-w-0">
-                    <span className="text-xs text-emerald-700 font-medium block">โอนจ่ายแล้ว</span>
-                    <span className="font-mono font-black text-emerald-800 text-sm sm:text-lg truncate block">
-                      ฿{totalPaidAmount.toFixed(2)}
-                    </span>
-                  </div>
-
+                {/* กล่องแจ้งเตือนเมื่อช่วงวันที่ทับซ้อนกับรายการจ่ายรอบอื่น */}
+                {(isCoveredByOther || isPartialOverlap) && overlapRecords.length > 0 && (
                   <div
-                    className={`p-3 rounded-2xl text-center border min-w-0 ${
-                      remainingUnpaid > 0
-                        ? 'bg-orange-50/70 border-orange-200 text-orange-800'
-                        : 'bg-gray-50 border-gray-200 text-gray-600'
+                    className={`p-3.5 rounded-2xl border space-y-2 text-left text-xs ${
+                      isCoveredByOther
+                        ? 'bg-indigo-50 border-indigo-200 text-indigo-950'
+                        : 'bg-orange-50 border-orange-200 text-orange-950'
                     }`}
                   >
-                    <span className="text-xs font-medium block">ยังไม่ได้โอน</span>
-                    <span className="font-mono font-black text-sm sm:text-lg truncate block">
-                      ฿{remainingUnpaid.toFixed(2)}
-                    </span>
+                    <div className="flex items-start space-x-2">
+                      {isCoveredByOther ? (
+                        <Layers size={17} className="text-indigo-600 shrink-0 mt-0.5" />
+                      ) : (
+                        <AlertTriangle size={17} className="text-orange-600 shrink-0 mt-0.5" />
+                      )}
+                      <div className="min-w-0">
+                        <p className="font-bold text-xs sm:text-sm leading-snug">
+                          {isCoveredByOther
+                            ? 'ช่วงวันที่นี้จ่ายครอบคลุมครบแล้วในรอบอื่น'
+                            : `มีรายการจ่ายทับซ้อนบางวันในงวดนี้ (${payrollCoverage.coveredDays}/${payrollCoverage.totalTargetDays} วัน)`}
+                        </p>
+                        <p
+                          className={`text-[11px] mt-0.5 ${
+                            isCoveredByOther ? 'text-indigo-800' : 'text-orange-800'
+                          }`}
+                        >
+                          {isCoveredByOther
+                            ? 'คุณได้รับเงินครอบคลุมช่วงวันที่นี้แล้ว กดดูหลักฐานการจ่ายจริงได้ด้านล่าง'
+                            : 'แสดงยอดคำนวณแยกตามช่วงวันที่ที่เลือก และไม่ได้นำยอดคนละรอบมาหักลบโดยตรง'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {overlapRecords.map((rec) => {
+                        const recIsCash = rec.paymentMethod === 'cash';
+                        return (
+                          <button
+                            key={rec.id}
+                            type="button"
+                            onClick={() => handleOpenSlip(rec)}
+                            className="w-full text-left bg-white/90 hover:bg-white border border-black/10 rounded-xl px-3 py-2 flex items-center justify-between gap-2 transition cursor-pointer"
+                          >
+                            <div className="min-w-0">
+                              <span className="font-bold text-gray-800 block truncate">
+                                • {rec.periodLabel}{' '}
+                                <span
+                                  className={`font-bold ${
+                                    recIsCash ? 'text-blue-700' : 'text-emerald-700'
+                                  }`}
+                                >
+                                  ({recIsCash ? 'เงินสด' : 'โอนเงิน'})
+                                </span>
+                              </span>
+                              <span className="text-[10px] text-gray-500 block">
+                                จ่ายเมื่อ {new Date(rec.created_at).toLocaleDateString('th-TH')}
+                                {rec.startStr && rec.endStr
+                                  ? ` • ${formatThaiDate(rec.startStr)} – ${formatThaiDate(rec.endStr)}`
+                                  : ''}
+                              </span>
+                            </div>
+                            <span
+                              className={`font-mono font-black text-xs sm:text-sm shrink-0 ${
+                                recIsCash ? 'text-blue-700' : 'text-[#15803d]'
+                              }`}
+                            >
+                              ฿{Number(rec.net_amount || 0).toFixed(2)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
+                )}
+
+                <div className="space-y-2.5 pt-3 border-t border-gray-100 text-xs sm:text-sm">
+                  {isCoveredByOther ? (
+                    <>
+                      <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
+                        <div className="bg-indigo-50/80 p-3 rounded-2xl text-center border border-indigo-200 min-w-0">
+                          <span className="text-xs text-indigo-700 font-medium block">ยอดรอบที่จ่ายครอบคลุม</span>
+                          <span className="font-mono font-black text-indigo-900 text-sm sm:text-lg truncate block">
+                            ฿{overlapTotal.toFixed(2)}
+                          </span>
+                        </div>
+                        <div className="bg-emerald-50/70 p-3 rounded-2xl text-center border border-emerald-200 min-w-0">
+                          <span className="text-xs text-emerald-700 font-medium block">สถานะช่วงวันที่นี้</span>
+                          <span className="font-bold text-emerald-800 text-xs sm:text-base block mt-0.5">
+                            จ่ายครบแล้ว (รอบอื่น)
+                          </span>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 text-xs">
+                        <div className="bg-emerald-50/50 border border-emerald-100 rounded-xl px-3 py-2 flex items-center justify-between gap-1.5 min-w-0">
+                          <span className="flex items-center space-x-1 text-emerald-700 font-semibold truncate">
+                            <CreditCard size={13} className="shrink-0" />
+                            <span>โอนจ่าย (รอบที่รวมอยู่)</span>
+                          </span>
+                          <span className="font-mono font-bold text-emerald-800 shrink-0">
+                            ฿{overlapTransferTotal.toFixed(2)}
+                          </span>
+                        </div>
+                        <div className="bg-blue-50/50 border border-blue-100 rounded-xl px-3 py-2 flex items-center justify-between gap-1.5 min-w-0">
+                          <span className="flex items-center space-x-1 text-blue-700 font-semibold truncate">
+                            <Banknote size={13} className="shrink-0" />
+                            <span>เงินสด (รอบที่รวมอยู่)</span>
+                          </span>
+                          <span className="font-mono font-bold text-blue-800 shrink-0">
+                            ฿{overlapCashTotal.toFixed(2)}
+                          </span>
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
+                        <div className="bg-emerald-50/70 p-3 rounded-2xl text-center border border-emerald-100 min-w-0">
+                          <span className="text-xs text-emerald-700 font-medium block">
+                            {isPartialOverlap ? 'จ่ายตรงรอบนี้แล้ว' : 'จ่ายแล้วทั้งหมด'}
+                          </span>
+                          <span className="font-mono font-black text-emerald-800 text-sm sm:text-lg truncate block">
+                            ฿{totalPaidAmount.toFixed(2)}
+                          </span>
+                        </div>
+
+                        {isPartialOverlap ? (
+                          <div className="bg-orange-50/80 p-3 rounded-2xl text-center border border-orange-200 min-w-0">
+                            <span className="text-xs text-orange-700 font-medium block">
+                              ยอดทับซ้อนรอบอื่น
+                            </span>
+                            <span className="font-mono font-black text-orange-800 text-sm sm:text-lg truncate block">
+                              ฿{overlapTotal.toFixed(2)}
+                            </span>
+                          </div>
+                        ) : (
+                          <div
+                            className={`p-3 rounded-2xl text-center border min-w-0 ${
+                              remainingUnpaid > 0
+                                ? 'bg-orange-50/70 border-orange-200 text-orange-800'
+                                : 'bg-gray-50 border-gray-200 text-gray-600'
+                            }`}
+                          >
+                            <span className="text-xs font-medium block">ยังไม่จ่าย</span>
+                            <span className="font-mono font-black text-sm sm:text-lg truncate block">
+                              ฿{remainingUnpaid.toFixed(2)}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 text-xs">
+                        <div className="bg-emerald-50/50 border border-emerald-100 rounded-xl px-3 py-2 flex items-center justify-between gap-1.5 min-w-0">
+                          <span className="flex items-center space-x-1 text-emerald-700 font-semibold truncate">
+                            <CreditCard size={13} className="shrink-0" />
+                            <span>โอนจ่าย</span>
+                          </span>
+                          <span className="font-mono font-bold text-emerald-800 shrink-0">
+                            ฿{totalPaidTransfer.toFixed(2)}
+                          </span>
+                        </div>
+                        <div className="bg-blue-50/50 border border-blue-100 rounded-xl px-3 py-2 flex items-center justify-between gap-1.5 min-w-0">
+                          <span className="flex items-center space-x-1 text-blue-700 font-semibold truncate">
+                            <Banknote size={13} className="shrink-0" />
+                            <span>เงินสด</span>
+                          </span>
+                          <span className="font-mono font-bold text-blue-800 shrink-0">
+                            ฿{totalPaidCash.toFixed(2)}
+                          </span>
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -711,7 +1280,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                 </div>
               </div>
 
-              {/* 2 คอลัมน์บนจอคอมพิวเตอร์: รายละเอียดยอดเงิน & สลิปหลักฐานโอนเงิน */}
+              {/* 2 คอลัมน์บนจอคอมพิวเตอร์: รายละเอียดยอดเงิน & หลักฐานการจ่ายเงินทั้งเดือน */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-5 items-start">
                 {/* รายละเอียดสรุปรายรับ - รายหัก */}
                 <div className="bg-white p-4 sm:p-5 rounded-3xl border border-gray-100 shadow-sm space-y-3 text-xs sm:text-sm">
@@ -797,91 +1366,97 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                     <span className="font-mono text-emerald-800 text-sm sm:text-base shrink-0">฿{totalNetSalary.toFixed(2)}</span>
                   </div>
 
-                  {totalPaidAmount > 0 && (
+                  {totalPaidTransfer > 0 && (
                     <div className="flex justify-between items-center gap-2 text-emerald-700 font-semibold bg-emerald-50/80 p-2.5 rounded-xl">
-                      <span>หัก โอนจ่ายแล้ว</span>
-                      <span className="font-mono font-bold shrink-0">-฿{totalPaidAmount.toFixed(2)}</span>
+                      <span className="flex items-center space-x-1.5">
+                        <CreditCard size={14} className="shrink-0" />
+                        <span>หัก โอนจ่ายแล้ว</span>
+                      </span>
+                      <span className="font-mono font-bold shrink-0">-฿{totalPaidTransfer.toFixed(2)}</span>
                     </div>
                   )}
 
-                  <div className="pt-2 border-t flex justify-between items-center gap-2 text-sm sm:text-base">
-                    <span className="font-bold text-gray-800">ยอดคงเหลือที่ยังไม่โอน</span>
-                    <span
-                      className={`font-black font-mono text-base sm:text-lg shrink-0 ${
-                        remainingUnpaid > 0 ? 'text-orange-600' : 'text-[#15803d]'
-                      }`}
-                    >
-                      ฿{remainingUnpaid.toFixed(2)}
-                    </span>
-                  </div>
-                </div>
+                  {totalPaidCash > 0 && (
+                    <div className="flex justify-between items-center gap-2 text-blue-700 font-semibold bg-blue-50/80 p-2.5 rounded-xl">
+                      <span className="flex items-center space-x-1.5">
+                        <Banknote size={14} className="shrink-0" />
+                        <span>หัก จ่ายเงินสดแล้ว</span>
+                      </span>
+                      <span className="font-mono font-bold shrink-0">-฿{totalPaidCash.toFixed(2)}</span>
+                    </div>
+                  )}
 
-                {/* ส่วนสลิปเงินเดือนที่ได้รับจากแอดมิน */}
-                <div className="bg-white p-4 sm:p-5 rounded-3xl border border-gray-100 shadow-sm space-y-3">
-                  <h3 className="font-bold text-gray-800 text-xs sm:text-sm border-b pb-2.5 flex items-center space-x-1.5">
-                    <FileText size={16} className="text-emerald-700 shrink-0" />
-                    <span>สลิปหลักฐานโอนเงิน</span>
-                  </h3>
-
-                  {paidSlips.length === 0 ? (
-                    <div className="bg-gray-50 p-5 rounded-2xl border border-gray-100 text-center text-xs sm:text-sm text-gray-400">
-                      ยังไม่มีสลิปโอนเงินสำหรับ {selectedMonth} ({periodLabelMap[selectedPeriod]})
+                  {isCoveredByOther ? (
+                    <div className="pt-2 border-t flex justify-between items-center gap-2 text-xs sm:text-sm bg-indigo-50/70 p-2.5 rounded-xl text-indigo-900">
+                      <span className="font-bold flex items-center space-x-1.5">
+                        <Layers size={15} className="text-indigo-600 shrink-0" />
+                        <span>สถานะช่วงนี้</span>
+                      </span>
+                      <span className="font-bold text-indigo-700 shrink-0">
+                        จ่ายครอบคลุมในรอบอื่นแล้ว
+                      </span>
+                    </div>
+                  ) : isPartialOverlap ? (
+                    <div className="pt-2 border-t bg-orange-50/80 p-2.5 rounded-xl text-orange-900 text-xs space-y-1">
+                      <div className="flex justify-between items-center gap-2 font-bold">
+                        <span className="flex items-center space-x-1">
+                          <AlertTriangle size={14} className="text-orange-600 shrink-0" />
+                          <span>ยอดที่จ่ายทับซ้อนรอบอื่น</span>
+                        </span>
+                        <span className="font-mono shrink-0">฿{overlapTotal.toFixed(2)}</span>
+                      </div>
+                      <p className="text-[11px] text-orange-800/90 leading-snug">
+                        มีวันทำงานทับซ้อน {payrollCoverage.coveredDays}/{payrollCoverage.totalTargetDays} วัน กรุณาตรวจสอบรายการหลักฐานด้านล่าง
+                      </p>
                     </div>
                   ) : (
-                    <div className="space-y-2.5">
-                      {paidSlips.map((slip) => (
-                        <div
-                          key={slip.id}
-                          onClick={() => handleOpenSlip(slip)}
-                          className="bg-gray-50/70 p-3.5 rounded-2xl border border-emerald-200/80 shadow-xs flex justify-between items-center gap-2 cursor-pointer hover:bg-emerald-50/60 transition group"
-                        >
-                          <div className="flex items-center space-x-3 min-w-0">
-                            <div className="w-10 h-10 bg-emerald-100 text-[#15803d] rounded-xl flex items-center justify-center shrink-0">
-                              <FileCheck size={20} />
-                            </div>
-                            <div className="min-w-0">
-                              <h4 className="font-bold text-gray-800 text-xs sm:text-sm group-hover:text-emerald-800 truncate">
-                                สลิปเงินเดือนงวด {slip.month}
-                              </h4>
-                              <p className="text-[10px] sm:text-xs text-gray-400 truncate">
-                                โอนแล้วเมื่อ {new Date(slip.created_at).toLocaleDateString('th-TH')}
-                              </p>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center space-x-1.5 shrink-0">
-                            <span className="font-mono font-bold text-emerald-700 text-xs sm:text-sm">
-                              ฿{Number(slip.net_amount || 0).toFixed(2)}
-                            </span>
-                            <ChevronRight size={18} className="text-gray-300 group-hover:text-emerald-600" />
-                          </div>
-                        </div>
-                      ))}
+                    <div className="pt-2 border-t flex justify-between items-center gap-2 text-sm sm:text-base">
+                      <span className="font-bold text-gray-800">ยอดคงเหลือที่ยังไม่จ่าย</span>
+                      <span
+                        className={`font-black font-mono text-base sm:text-lg shrink-0 ${
+                          remainingUnpaid > 0 ? 'text-orange-600' : 'text-[#15803d]'
+                        }`}
+                      >
+                        ฿{remainingUnpaid.toFixed(2)}
+                      </span>
                     </div>
                   )}
                 </div>
+
+                {/* ส่วนหลักฐานการจ่ายเงินทั้งหมดของเดือนนี้ + รอบที่ทับซ้อน */}
+                {slipsSection}
               </div>
             </>
           )}
         </div>
       </div>
 
-      {/* MODAL แสดงสลิปการโอนเงิน + รายละเอียดรายการเงินได้/รายการหัก */}
+      {/* MODAL แสดงสลิปโอนเงิน / ใบจ่ายเงินสด + รายละเอียดรายการเงินได้/รายการหัก */}
       {showSlipModal && selectedSlip && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200">
           <div className="bg-white w-full max-w-md rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col max-h-[88vh] overflow-hidden">
             <div className="p-4 px-5 border-b flex justify-between items-center gap-2 bg-white shrink-0">
-              <div className="min-w-0">
-                <h3 className="font-bold text-gray-800 text-base sm:text-lg truncate">สลิปการโอนเงิน</h3>
-                <p className="text-xs sm:text-sm text-emerald-700 font-semibold mt-0.5 truncate">
-                  งวด: {selectedSlip.month} ({getSlipPeriodText(selectedSlip.period)})
+              <div className="min-w-0 text-left">
+                <h3 className="font-bold text-gray-800 text-base sm:text-lg truncate">
+                  {isSelectedCash ? 'ใบจ่ายเงินเดือน (เงินสด)' : 'สลิปการโอนเงิน'}
+                </h3>
+                <p
+                  className={`text-xs sm:text-sm font-semibold mt-0.5 truncate ${
+                    isSelectedCash ? 'text-blue-700' : 'text-emerald-700'
+                  }`}
+                >
+                  งวด: {selectedSlip.month} ({selectedSlip.periodLabel || getPeriodLabel(selectedSlip.period)})
                 </p>
               </div>
               <div className="flex items-center space-x-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => handlePreviewPayslipImage(selectedSlip)}
-                  className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-[#15803d] border border-emerald-200 rounded-xl text-xs font-bold flex items-center space-x-1 transition cursor-pointer"
+                  className={`px-2.5 py-1.5 border rounded-xl text-xs font-bold flex items-center space-x-1 transition cursor-pointer ${
+                    isSelectedCash
+                      ? 'bg-blue-50 hover:bg-blue-100 text-blue-700 border-blue-200'
+                      : 'bg-emerald-50 hover:bg-emerald-100 text-[#15803d] border-emerald-200'
+                  }`}
                 >
                   <Eye size={14} />
                   <span>รูปใบแจ้งยอด</span>
@@ -896,14 +1471,58 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
             </div>
 
             <div className="p-5 overflow-y-auto space-y-4 text-xs sm:text-sm flex-1">
-              <div className="bg-emerald-50/70 p-4 rounded-3xl border border-emerald-100 text-center">
-                <span className="text-gray-500 text-xs font-medium block">ยอดเงินโอนสุทธิ</span>
-                <span className="text-3xl font-black text-[#15803d] font-mono mt-1 block">
+              <div
+                className={`p-4 rounded-3xl border text-center ${
+                  isSelectedCash
+                    ? 'bg-blue-50/70 border-blue-100'
+                    : 'bg-emerald-50/70 border-emerald-100'
+                }`}
+              >
+                <span className="text-gray-500 text-xs font-medium block">
+                  {isSelectedCash ? 'ยอดเงินสดสุทธิที่ได้รับ' : 'ยอดเงินโอนสุทธิ'}
+                </span>
+                <span
+                  className={`text-3xl font-black font-mono mt-1 block ${
+                    isSelectedCash ? 'text-blue-700' : 'text-[#15803d]'
+                  }`}
+                >
                   ฿{Number(selectedSlip.net_amount || 0).toFixed(2)}
+                </span>
+                <div className="mt-2 flex items-center justify-center flex-wrap gap-1.5">
+                  <div
+                    className={`inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-white/90 border ${
+                      isSelectedCash ? 'border-blue-200 text-blue-700' : 'border-emerald-200 text-emerald-700'
+                    }`}
+                  >
+                    {isSelectedCash ? (
+                      <>
+                        <Banknote size={13} />
+                        <span>วิธีจ่าย: เงินสด</span>
+                      </>
+                    ) : (
+                      <>
+                        <CreditCard size={13} />
+                        <span>วิธีจ่าย: โอนเงิน</span>
+                      </>
+                    )}
+                  </div>
+                  {selectedSlip.relation && (
+                    <span
+                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                        getRelationBadge(selectedSlip.relation).className
+                      }`}
+                    >
+                      {getRelationBadge(selectedSlip.relation).text}
+                    </span>
+                  )}
+                </div>
+                <span className="block text-[11px] text-gray-500 mt-1.5">
+                  {isSelectedCash ? 'จ่ายเงินสดเมื่อ' : 'โอนเมื่อ'}{' '}
+                  {new Date(selectedSlip.created_at).toLocaleDateString('th-TH')}
                 </span>
               </div>
 
-              {/* รายละเอียดการคำนวณในสลิปนี้ */}
+              {/* รายละเอียดการคำนวณในรายการนี้ */}
               <div className="bg-gray-50 p-3.5 rounded-2xl border border-gray-100 space-y-2 text-xs">
                 <div className="flex justify-between items-center gap-2 text-gray-600">
                   <span>ค่าจ้างพื้นฐาน:</span>
@@ -937,7 +1556,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                 <div className="border rounded-2xl p-3 bg-gray-50 text-center space-y-2.5">
                   <img
                     src={selectedSlip.transfer_slip_url}
-                    alt="สลิปโอนเงิน"
+                    alt={isSelectedCash ? 'หลักฐานการรับเงินสด' : 'สลิปโอนเงิน'}
                     className="w-full max-h-72 sm:max-h-80 object-contain rounded-xl mx-auto shadow-sm"
                   />
                   <button
@@ -945,18 +1564,26 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                     onClick={() =>
                       downloadDataUrl(
                         selectedSlip.transfer_slip_url,
-                        `TransferSlip_${selectedSlip.month || 'Payment'}.png`
+                        `${isSelectedCash ? 'CashReceipt' : 'TransferSlip'}_${selectedSlip.month || 'Payment'}.png`
                       )
                     }
-                    className="px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 text-[#15803d] border border-emerald-200 rounded-xl text-xs font-bold inline-flex items-center space-x-1.5 shadow-xs transition active:scale-95 cursor-pointer"
+                    className={`px-3.5 py-2 border rounded-xl text-xs font-bold inline-flex items-center space-x-1.5 shadow-xs transition active:scale-95 cursor-pointer ${
+                      isSelectedCash
+                        ? 'bg-blue-50 hover:bg-blue-100 text-blue-700 border-blue-200'
+                        : 'bg-emerald-50 hover:bg-emerald-100 text-[#15803d] border-emerald-200'
+                    }`}
                   >
                     <Download size={14} />
-                    <span>บันทึกรูปสลิปโอนเงิน</span>
+                    <span>
+                      {isSelectedCash ? 'บันทึกรูปหลักฐานรับเงินสด' : 'บันทึกรูปสลิปโอนเงิน'}
+                    </span>
                   </button>
                 </div>
               ) : (
                 <div className="py-8 text-center text-xs sm:text-sm text-gray-400 italic bg-gray-50 rounded-2xl border">
-                  ไม่มีไฟล์รูปภาพสลิปการโอน
+                  {isSelectedCash
+                    ? 'ชำระด้วยเงินสดเรียบร้อยแล้ว (ไม่มีรูปหลักฐานแนบ)'
+                    : 'ไม่มีไฟล์รูปภาพสลิปการโอน'}
                 </div>
               )}
             </div>
@@ -964,7 +1591,11 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
             <div className="p-4 bg-gray-50 border-t shrink-0">
               <button
                 onClick={() => setShowSlipModal(false)}
-                className="w-full py-3 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl shadow-md transition text-xs sm:text-sm cursor-pointer"
+                className={`w-full py-3 text-white font-bold rounded-2xl shadow-md transition text-xs sm:text-sm cursor-pointer ${
+                  isSelectedCash
+                    ? 'bg-blue-600 hover:bg-blue-700'
+                    : 'bg-[#15803d] hover:bg-emerald-800'
+                }`}
               >
                 ปิดหน้าต่าง
               </button>
