@@ -1326,8 +1326,12 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
                   <div className="flex items-start space-x-2 min-w-0">
                     <Layers size={16} className="text-indigo-600 shrink-0 mt-0.5" />
                     <p className="leading-snug">
-                      พบพนักงาน <strong>{coveredEmps.length} คน</strong> ที่มีรายการจ่ายรอบอื่นครอบคลุมช่วงวันที่นี้ครบแล้ว
-                      (แยกออกจากรายการ &ldquo;ยังไม่จ่าย&rdquo; เพื่อป้องกันการกดจ่ายซ้ำ)
+                      <strong className="block">
+                        จ่ายครบในรอบอื่นแล้ว {coveredEmps.length} คน
+                      </strong>
+                      <span className="block text-[11px] opacity-80 mt-0.5">
+                        แยกออกจาก &ldquo;ยังไม่จ่าย&rdquo; เพื่อกันจ่ายซ้ำ
+                      </span>
                     </p>
                   </div>
                   <button
