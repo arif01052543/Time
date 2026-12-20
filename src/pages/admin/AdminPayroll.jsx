@@ -1147,7 +1147,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
                               className="flex-1 py-2.5 bg-emerald-50 hover:bg-emerald-100 text-[#15803d] font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 border border-emerald-200/80 transition active:scale-[0.98] cursor-pointer"
                             >
                               <Banknote size={17} />
-                              <span>ตรวจสอบรายละเอียด & จ่ายเงิน</span>
+                              <span>ตรวจสอบรายละเอียด</span>
                             </button>
                           )}
 
