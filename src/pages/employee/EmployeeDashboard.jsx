@@ -8,7 +8,6 @@ import EmployeeHomeTab from './dashboard/EmployeeHomeTab';
 import EmployeeScheduleModal from './dashboard/EmployeeScheduleModal';
 import EmployeeActionModals from './dashboard/EmployeeActionModals';
 import CheckInCameraModal from './dashboard/CheckInCameraModal';
-import { toLocalDateStr } from '../admin/payroll/payrollHelpers';
 
 export default function EmployeeDashboard({ currentUser, onLogout }) {
   const [activeTab, setActiveTab] = useState('home');
@@ -51,12 +50,6 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
   const todayDateStr = getLocalTodayStr();
 
   // Modal States
-  const [showAttendanceModal, setShowAttendanceModal] = useState(false);
-  const [selectedAttendanceMonth, setSelectedAttendanceMonth] = useState(todayDateStr.slice(0, 7));
-  const [attendanceHistory, setAttendanceHistory] = useState([]);
-  const [attendanceSchedulesMap, setAttendanceSchedulesMap] = useState({});
-  const [loadingAttendanceHistory, setLoadingAttendanceHistory] = useState(false);
-
   const [showLeaveModal, setShowLeaveModal] = useState(false);
   const [leaveModalTab, setLeaveModalTab] = useState('form');
   const [selectedLeaveMonth, setSelectedLeaveMonth] = useState(todayDateStr.slice(0, 7));
@@ -90,54 +83,6 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
     reason: ''
   });
   const [submittingSwap, setSubmittingSwap] = useState(false);
-
-  // ดึงประวัติการลงเวลาของพนักงานตามเดือนที่เลือก
-  const fetchEmployeeAttendanceHistory = async (monthStr) => {
-    if (!currentUser?.id || !monthStr) return;
-    setLoadingAttendanceHistory(true);
-    try {
-      const targetShopId = userProfile?.shop_id || currentUser?.shop_id || shopInfo?.id;
-      const [y, m] = monthStr.split('-').map(Number);
-      const startOfMonth = new Date(y, m - 1, 1, 0, 0, 0, 0);
-      const endOfMonth = new Date(y, m, 0, 23, 59, 59, 999);
-
-      let schedQuery = supabase
-        .from('employee_schedules')
-        .select('work_date, start_time, end_time')
-        .eq('employee_id', currentUser.id)
-        .gte('work_date', toLocalDateStr(startOfMonth.toISOString()))
-        .lte('work_date', toLocalDateStr(endOfMonth.toISOString()));
-      if (targetShopId) schedQuery = schedQuery.eq('shop_id', targetShopId);
-
-      let timeQuery = supabase
-        .from('time_entries')
-        .select('*')
-        .eq('user_id', currentUser.id)
-        .gte('created_at', startOfMonth.toISOString())
-        .lte('created_at', endOfMonth.toISOString())
-        .order('created_at', { ascending: false });
-      if (targetShopId) timeQuery = timeQuery.eq('shop_id', targetShopId);
-
-      const [{ data: scheds }, { data: entries }] = await Promise.all([schedQuery, timeQuery]);
-
-      const sMap = {};
-      (scheds || []).forEach((s) => {
-        sMap[s.work_date] = s;
-      });
-      setAttendanceSchedulesMap(sMap);
-      setAttendanceHistory(entries || []);
-    } catch (err) {
-      console.error('Error fetching attendance history:', err);
-    } finally {
-      setLoadingAttendanceHistory(false);
-    }
-  };
-
-  useEffect(() => {
-    if (showAttendanceModal) {
-      fetchEmployeeAttendanceHistory(selectedAttendanceMonth);
-    }
-  }, [showAttendanceModal, selectedAttendanceMonth]);
 
   // ดึงประวัติใบลาและประวัติการเบิกเงินของพนักงาน
   const fetchMyLeavesAndAdvances = async (empId) => {
@@ -688,10 +633,6 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
             formatTimeOnly={formatTimeOnly}
             onLogout={onLogout}
             onClockAction={handleClockAction}
-            onOpenAttendanceHistory={() => {
-              setSelectedAttendanceMonth(todayDateStr.slice(0, 7));
-              setShowAttendanceModal(true);
-            }}
             onOpenScheduleModal={() => {
               setScheduleModalTab('calendar');
               setShowScheduleModal(true);
@@ -738,19 +679,10 @@ export default function EmployeeDashboard({ currentUser, onLogout }) {
         onSubmitSwapRequest={handleSubmitSwapRequest}
       />
 
-      {/* Modal ประวัติลงเวลา, ยื่นใบลา, ขอเบิกเงิน และ Alert */}
+      {/* Modal ยื่นใบลา, ขอเบิกเงิน และ Alert */}
       <EmployeeActionModals
         alertModal={alertModal}
         onCloseAlert={() => setAlertModal({ ...alertModal, show: false })}
-        showAttendanceModal={showAttendanceModal}
-        onCloseAttendanceModal={() => setShowAttendanceModal(false)}
-        selectedAttendanceMonth={selectedAttendanceMonth}
-        setSelectedAttendanceMonth={setSelectedAttendanceMonth}
-        attendanceHistory={attendanceHistory}
-        attendanceSchedulesMap={attendanceSchedulesMap}
-        loadingAttendanceHistory={loadingAttendanceHistory}
-        userProfile={userProfile || currentUser}
-        shopInfo={shopInfo}
         showLeaveModal={showLeaveModal}
         onCloseLeaveModal={() => setShowLeaveModal(false)}
         leaveModalTab={leaveModalTab}

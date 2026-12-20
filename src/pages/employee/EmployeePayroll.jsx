@@ -4,7 +4,7 @@ import {
   ArrowLeft, Calendar, Clock, CheckCircle2,
   Banknote, CreditCard, FileText, X, ChevronDown, ChevronUp,
   Home, Wallet, User, ChevronRight, FileCheck, Eye, Download,
-  TrendingUp, Layers, AlertTriangle
+  TrendingUp, Layers, AlertTriangle, History
 } from 'lucide-react';
 import {
   PAYROLL_PERIOD_OPTIONS,
@@ -20,6 +20,8 @@ import {
   downloadDataUrl
 } from '../admin/payroll/payrollHelpers';
 import PayslipImagePreviewModal from '../admin/payroll/PayslipImagePreviewModal';
+
+const DAILY_PAGE_SIZE = 7;
 
 // แคชข้อมูลชั่วคราวในหน่วยความจำ เพื่อให้เปิดหน้าหรือสลับแท็บกลับมาแสดงผลได้ทันที
 const empPayrollCache = {};
@@ -163,6 +165,20 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
   const [otAmount, setOtAmount] = useState(0);
   const [showOtDetails, setShowOtDetails] = useState(true);
 
+  // ประวัติการลงเวลา & รายได้รายวัน (แสดงในป๊อปอัป)
+  const [dailyRecords, setDailyRecords] = useState([]);
+  const [dailyFilter, setDailyFilter] = useState('all'); // 'all' | 'present' | 'late'
+  const [visibleDailyCount, setVisibleDailyCount] = useState(DAILY_PAGE_SIZE);
+  const [expandedDailyId, setExpandedDailyId] = useState(null);
+  const [showDailyModal, setShowDailyModal] = useState(false);
+
+  const handleOpenDailyModal = (filter = 'all') => {
+    setDailyFilter(filter);
+    setVisibleDailyCount(DAILY_PAGE_SIZE);
+    setExpandedDailyId(null);
+    setShowDailyModal(true);
+  };
+
   // ตัวเลขสรุปยอดเงิน (แยกโอน / เงินสด) + ผลการตรวจความทับซ้อนของงวด
   const [grossSalary, setGrossSalary] = useState(0);
   const [totalNetSalary, setTotalNetSalary] = useState(0);
@@ -267,6 +283,18 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
           if (selectedPeriod) fetchEmployeePayrollData(true);
         }
       )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'time_entries',
+          filter: `user_id=eq.${currentUser.id}`
+        },
+        () => {
+          if (selectedPeriod) fetchEmployeePayrollData(true);
+        }
+      )
       .subscribe();
 
     return () => {
@@ -294,6 +322,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
     setOtEntries(otList);
     setShowOtDetails(otList.length <= 3);
     setOtAmount(summary.otAmount || 0);
+    setDailyRecords(summary.dailyRecords || []);
     setGrossSalary(summary.grossSalary);
     setTotalNetSalary(summary.totalNetSalary);
     setPaidSlips(summary.paidSlips || []);
@@ -417,7 +446,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
       let schedQuery = supabase
         .from('employee_schedules')
-        .select('work_date, start_time, is_off_day')
+        .select('work_date, start_time, end_time, is_off_day')
         .eq('employee_id', currentUser.id)
         .gte('work_date', startDateStr)
         .lte('work_date', endDateStr);
@@ -425,10 +454,11 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
       let timeQuery = supabase
         .from('time_entries')
-        .select('clock_in, clock_out, created_at')
+        .select('id, clock_in, clock_out, created_at')
         .eq('user_id', currentUser.id)
         .gte('created_at', startIso)
-        .lte('created_at', endIso);
+        .lte('created_at', endIso)
+        .order('created_at', { ascending: false });
       if (targetShopId) timeQuery = timeQuery.eq('shop_id', targetShopId);
 
       let leaveQuery = supabase
@@ -548,6 +578,17 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         scheduleMap[s.work_date] = s;
       });
 
+      const rate = Number(currentUser.salary_rate) || 0;
+      const penaltyRate = Number(currentUser.late_penalty_rate) || 0;
+
+      // จัดกลุ่ม OT ตามวันที่ (YYYY-MM-DD) เพื่อนำไปแสดงคู่กับประวัติลงเวลาของวันนั้น
+      const otByDate = {};
+      otRows.forEach((ot) => {
+        if (!ot.ot_date) return;
+        if (!otByDate[ot.ot_date]) otByDate[ot.ot_date] = [];
+        otByDate[ot.ot_date].push(ot);
+      });
+
       const entries = timeRes.data || [];
       const workedCount = entries.length;
 
@@ -555,17 +596,68 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       let rawHours = 0;
       let missingOutCount = 0;
 
-      entries.forEach((entry) => {
+      // เรียงจากวันเวลาล่าสุดขึ้นบน
+      const sortedEntries = [...entries].sort((a, b) => {
+        const tA = new Date(a.clock_in || a.created_at || 0).getTime();
+        const tB = new Date(b.clock_in || b.created_at || 0).getTime();
+        return tB - tA;
+      });
+
+      const attachedOtDates = new Set();
+
+      const dailyList = sortedEntries.map((entry, idx) => {
         const clockInStr = entry.clock_in || entry.created_at;
+        const clockOutStr = entry.clock_out || null;
         const workDate = toLocalDateStr(clockInStr);
         const daySched = scheduleMap[workDate];
         const effectiveStart = daySched?.start_time || currentUser.work_start || '16:00';
+        const effectiveEnd = daySched?.end_time || currentUser.work_end || '';
 
-        totalLateMins += calculateLateMinutes(clockInStr, effectiveStart);
+        const entryLateMins = calculateLateMinutes(clockInStr, effectiveStart);
+        totalLateMins += entryLateMins;
 
         const { hours, isIncomplete } = calculateEntryHours(entry);
         rawHours += hours;
         if (isIncomplete) missingOutCount += 1;
+
+        const entryHours = Number(hours.toFixed(2));
+        const dayBasePay = isPartTime
+          ? Number((hours * rate).toFixed(2))
+          : Number(rate.toFixed(2));
+        const dayLatePenalty = Number((entryLateMins * penaltyRate).toFixed(2));
+
+        // ผูก OT ของวันนั้นเข้ากับแถวล่าสุดของวันนั้นเพียงครั้งเดียว (กันแสดงซ้ำกรณีมีหลายแถวในวันเดียวกัน)
+        let dayOtItems = [];
+        let dayOtAmount = 0;
+        if (workDate && !attachedOtDates.has(workDate) && otByDate[workDate]) {
+          dayOtItems = otByDate[workDate];
+          dayOtAmount = Number(
+            dayOtItems.reduce((sum, ot) => sum + Number(ot.amount || 0), 0).toFixed(2)
+          );
+          attachedOtDates.add(workDate);
+        }
+
+        const dayNetPay = Math.max(
+          0,
+          Number((dayBasePay + dayOtAmount - dayLatePenalty).toFixed(2))
+        );
+
+        return {
+          id: entry.id || `${workDate}_${idx}`,
+          workDate,
+          shiftStart: effectiveStart,
+          shiftEnd: effectiveEnd,
+          clockIn: clockInStr,
+          clockOut: clockOutStr,
+          hoursWorked: entryHours,
+          isIncomplete,
+          lateMinutes: entryLateMins,
+          basePay: dayBasePay,
+          otItems: dayOtItems,
+          otAmount: dayOtAmount,
+          latePenalty: dayLatePenalty,
+          netPay: dayNetPay
+        };
       });
 
       const totalHours = Number(rawHours.toFixed(2));
@@ -579,9 +671,6 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       const totalOt = Number(
         otRows.reduce((sum, item) => sum + Number(item.amount || 0), 0).toFixed(2)
       );
-
-      const rate = Number(currentUser.salary_rate) || 0;
-      const penaltyRate = Number(currentUser.late_penalty_rate) || 0;
 
       const gross = isPartTime
         ? Number((totalHours * rate).toFixed(2))
@@ -622,6 +711,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         advanceAmount: totalAdv,
         otEntries: otRows,
         otAmount: totalOt,
+        dailyRecords: dailyList,
         grossSalary: gross,
         totalNetSalary: net,
         paidSlips: coverage.exactRecords,
@@ -681,6 +771,26 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
     return `${d}/${m}/${y}`;
   };
 
+  const formatWorkDateThai = (dateStr) => {
+    if (!dateStr) return '-';
+    const parts = String(dateStr).split('-').map(Number);
+    if (parts.length !== 3 || parts.some(Number.isNaN)) return formatThaiDate(dateStr);
+    const [y, m, d] = parts;
+    return new Date(y, m - 1, d).toLocaleDateString('th-TH', {
+      weekday: 'short',
+      day: 'numeric',
+      month: 'short',
+      year: '2-digit'
+    });
+  };
+
+  const formatTimeShort = (isoStr) => {
+    if (!isoStr) return '--:--';
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return '--:--';
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
+
   // สร้างและเปิดดูรูปสลิปเงินเดือนก่อนบันทึก (รองรับป้ายจ่ายรอบอื่น / จ่ายบางส่วน)
   const handlePreviewPayslipImage = (slipObj = null) => {
     const { start, end } = getDateRange();
@@ -735,6 +845,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
   };
 
   const rateVal = Number(currentUser?.salary_rate) || 0;
+  const penaltyRateVal = Number(currentUser?.late_penalty_rate) || 0;
   const isSelectedCash = selectedSlip?.payment_method === 'cash';
   const coverageStatus = payrollCoverage?.status || 'none';
   const isCoveredByOther = coverageStatus === 'covered';
@@ -743,6 +854,20 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
   const overlapTotal = payrollCoverage?.overlapTotal || 0;
   const overlapTransferTotal = payrollCoverage?.overlapTransferTotal || 0;
   const overlapCashTotal = payrollCoverage?.overlapCashTotal || 0;
+
+  // กรองและแบ่งหน้าสำหรับรายการประวัติลงเวลา & รายได้รายวัน (แสดงในป๊อปอัป)
+  const onTimeDailyCount = dailyRecords.filter((d) => d.lateMinutes === 0).length;
+  const lateDailyCount = dailyRecords.filter((d) => d.lateMinutes > 0).length;
+  const filteredDailyRecords = dailyRecords.filter((d) => {
+    if (dailyFilter === 'present') return d.lateMinutes === 0;
+    if (dailyFilter === 'late') return d.lateMinutes > 0;
+    return true;
+  });
+  const visibleDailyRecords = filteredDailyRecords.slice(0, visibleDailyCount);
+  const remainingDailyCount = Math.max(0, filteredDailyRecords.length - visibleDailyCount);
+
+  const dailyDateSet = new Set(dailyRecords.map((d) => d.workDate));
+  const unmatchedOtEntries = otEntries.filter((ot) => ot.ot_date && !dailyDateSet.has(ot.ot_date));
 
   const slipsSection = (
     <div className="bg-white p-4 sm:p-5 rounded-3xl border border-gray-100 shadow-sm space-y-3">
@@ -1221,21 +1346,28 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                 </div>
               </div>
 
-              {/* การ์ดสรุป 5 ช่อง (รวมค่าโอที OT) */}
+              {/* การ์ดสรุป 5 ช่อง (กดที่วันทำงาน / เวลาสาย เพื่อเปิดป๊อปอัปได้) */}
               <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5 sm:gap-3">
-                <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-100 shadow-sm flex items-center space-x-2.5 sm:space-x-3 min-w-0">
-                  <div className="w-9 h-9 sm:w-10 sm:h-10 bg-emerald-100/70 text-emerald-700 rounded-xl flex items-center justify-center shrink-0">
-                    <CheckCircle2 size={18} />
+                <button
+                  type="button"
+                  onClick={() => handleOpenDailyModal('all')}
+                  className="w-full bg-white hover:bg-emerald-50/40 active:scale-[0.98] p-3.5 sm:p-4 rounded-2xl border border-gray-100 hover:border-emerald-200 shadow-sm flex items-center justify-between gap-2 min-w-0 transition cursor-pointer text-left"
+                >
+                  <div className="flex items-center space-x-2.5 sm:space-x-3 min-w-0">
+                    <div className="w-9 h-9 sm:w-10 sm:h-10 bg-emerald-100/70 text-emerald-700 rounded-xl flex items-center justify-center shrink-0">
+                      <CheckCircle2 size={18} />
+                    </div>
+                    <div className="min-w-0">
+                      <span className="text-[10px] sm:text-xs text-gray-400 block font-medium truncate">
+                        {isPartTime ? 'ชั่วโมงทำงาน' : 'วันทำงาน'}
+                      </span>
+                      <span className="text-sm sm:text-base font-extrabold text-gray-800 font-mono truncate block">
+                        {isPartTime ? `${hoursWorked} ชม.` : `${daysWorked} วัน`}
+                      </span>
+                    </div>
                   </div>
-                  <div className="min-w-0">
-                    <span className="text-[10px] sm:text-xs text-gray-400 block font-medium truncate">
-                      {isPartTime ? 'ชั่วโมงทำงาน' : 'วันทำงาน'}
-                    </span>
-                    <span className="text-sm sm:text-base font-extrabold text-gray-800 font-mono truncate block">
-                      {isPartTime ? `${hoursWorked} ชม.` : `${daysWorked} วัน`}
-                    </span>
-                  </div>
-                </div>
+                  <ChevronRight size={15} className="text-gray-300 shrink-0" />
+                </button>
 
                 <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-100 shadow-sm flex items-center space-x-2.5 sm:space-x-3 min-w-0">
                   <div className="w-9 h-9 sm:w-10 sm:h-10 bg-purple-100/70 text-purple-700 rounded-xl flex items-center justify-center shrink-0">
@@ -1247,15 +1379,22 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                   </div>
                 </div>
 
-                <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-100 shadow-sm flex items-center space-x-2.5 sm:space-x-3 min-w-0">
-                  <div className="w-9 h-9 sm:w-10 sm:h-10 bg-orange-100/80 text-orange-700 rounded-xl flex items-center justify-center shrink-0">
-                    <Clock size={18} />
+                <button
+                  type="button"
+                  onClick={() => handleOpenDailyModal(lateDailyCount > 0 ? 'late' : 'all')}
+                  className="w-full bg-white hover:bg-orange-50/40 active:scale-[0.98] p-3.5 sm:p-4 rounded-2xl border border-gray-100 hover:border-orange-200 shadow-sm flex items-center justify-between gap-2 min-w-0 transition cursor-pointer text-left"
+                >
+                  <div className="flex items-center space-x-2.5 sm:space-x-3 min-w-0">
+                    <div className="w-9 h-9 sm:w-10 sm:h-10 bg-orange-100/80 text-orange-700 rounded-xl flex items-center justify-center shrink-0">
+                      <Clock size={18} />
+                    </div>
+                    <div className="min-w-0">
+                      <span className="text-[10px] sm:text-xs text-gray-400 block font-medium truncate">เวลาสาย</span>
+                      <span className="text-sm sm:text-base font-extrabold text-gray-800 font-mono truncate block">{lateMinutes} นาที</span>
+                    </div>
                   </div>
-                  <div className="min-w-0">
-                    <span className="text-[10px] sm:text-xs text-gray-400 block font-medium truncate">เวลาสาย</span>
-                    <span className="text-sm sm:text-base font-extrabold text-gray-800 font-mono truncate block">{lateMinutes} นาที</span>
-                  </div>
-                </div>
+                  <ChevronRight size={15} className="text-gray-300 shrink-0" />
+                </button>
 
                 <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-100 shadow-sm flex items-center space-x-2.5 sm:space-x-3 min-w-0">
                   <div className="w-9 h-9 sm:w-10 sm:h-10 bg-blue-100/70 text-blue-700 rounded-xl flex items-center justify-center shrink-0">
@@ -1279,6 +1418,35 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                   </div>
                 </div>
               </div>
+
+              {/* ปุ่มแถวเดียวสำหรับเปิดป๊อปอัปประวัติการลงเวลา & รายได้รายวัน */}
+              <button
+                type="button"
+                onClick={() => handleOpenDailyModal('all')}
+                className="w-full bg-white hover:bg-emerald-50/50 active:scale-[0.99] px-4 py-3.5 rounded-2xl border border-emerald-100 shadow-sm flex items-center justify-between gap-3 transition cursor-pointer text-left"
+              >
+                <div className="flex items-center space-x-3 min-w-0">
+                  <div className="w-9 h-9 bg-emerald-100/80 text-[#15803d] rounded-xl flex items-center justify-center shrink-0">
+                    <History size={18} />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="font-bold text-gray-800 text-xs sm:text-sm block truncate">
+                      ประวัติการลงเวลา &amp; รายได้รายวัน
+                    </span>
+                    <span className="text-[11px] text-gray-400 block truncate">
+                      {dailyRecords.length > 0
+                        ? 'แตะเพื่อดูเวลาเข้า–ออก และยอดเงินแยกตามวัน'
+                        : 'ยังไม่มีประวัติการลงเวลาในช่วงวันที่เลือก'}
+                    </span>
+                  </div>
+                </div>
+                <div className="flex items-center space-x-1.5 shrink-0">
+                  <span className="text-[10px] font-bold text-[#15803d] bg-emerald-50 border border-emerald-100 px-2.5 py-0.5 rounded-full">
+                    {dailyRecords.length} รายการ
+                  </span>
+                  <ChevronRight size={18} className="text-gray-400" />
+                </div>
+              </button>
 
               {/* 2 คอลัมน์บนจอคอมพิวเตอร์: รายละเอียดยอดเงิน & หลักฐานการจ่ายเงินทั้งเดือน */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-5 items-start">
@@ -1596,6 +1764,313 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                     ? 'bg-blue-600 hover:bg-blue-700'
                     : 'bg-[#15803d] hover:bg-emerald-800'
                 }`}
+              >
+                ปิดหน้าต่าง
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL ประวัติการลงเวลา & รายได้รายวัน */}
+      {showDailyModal && (
+        <div
+          onClick={() => setShowDailyModal(false)}
+          className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white w-full max-w-md rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col max-h-[88dvh] overflow-hidden text-left"
+          >
+            {/* Header ป๊อปอัป */}
+            <div className="p-4 px-5 border-b flex justify-between items-center gap-2 bg-white shrink-0">
+              <div className="flex items-center space-x-2.5 min-w-0">
+                <div className="w-9 h-9 bg-emerald-100/80 text-[#15803d] rounded-xl flex items-center justify-center shrink-0">
+                  <History size={18} />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="font-bold text-gray-800 text-sm sm:text-base truncate">
+                    ประวัติการลงเวลา &amp; รายได้รายวัน
+                  </h3>
+                  <p className="text-[11px] text-gray-500 truncate">
+                    {selectedPeriod === 'custom'
+                      ? `${formatShortDate(customStartDate)} – ${formatShortDate(customEndDate)}`
+                      : `รอบ ${currentPeriodLabel}`}{' '}
+                    ({dailyRecords.length} รายการ)
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDailyModal(false)}
+                className="w-8 h-8 bg-gray-100 hover:bg-gray-200 text-gray-500 rounded-full flex items-center justify-center transition cursor-pointer shrink-0"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {/* สรุปย่อ + ตัวกรอง (ตรึงไว้ด้านบนไม่เลื่อนหาย) */}
+            <div className="px-4 pt-3 pb-2.5 border-b border-gray-100 space-y-2.5 bg-white shrink-0">
+              <div className="grid grid-cols-3 gap-2 text-center text-[11px]">
+                <div className="bg-emerald-50/70 border border-emerald-100 rounded-xl py-1.5 px-2">
+                  <span className="text-emerald-700/80 block text-[10px]">
+                    {isPartTime ? 'รวมชั่วโมง' : 'วันทำงาน'}
+                  </span>
+                  <span className="font-mono font-bold text-emerald-800">
+                    {isPartTime ? `${hoursWorked} ชม.` : `${daysWorked} วัน`}
+                  </span>
+                </div>
+                <div className="bg-teal-50/70 border border-teal-100 rounded-xl py-1.5 px-2">
+                  <span className="text-teal-700/80 block text-[10px]">ค่า OT รวม</span>
+                  <span className="font-mono font-bold text-[#15803d]">
+                    {otAmount > 0 ? `+฿${otAmount.toFixed(2)}` : '฿0.00'}
+                  </span>
+                </div>
+                <div className="bg-orange-50/70 border border-orange-100 rounded-xl py-1.5 px-2">
+                  <span className="text-orange-700/80 block text-[10px]">หักมาสาย</span>
+                  <span className="font-mono font-bold text-orange-700">
+                    {latePenalty > 0 ? `-฿${latePenalty.toFixed(2)}` : '฿0.00'}
+                  </span>
+                </div>
+              </div>
+
+              {dailyRecords.length > 0 && (
+                <div className="grid grid-cols-3 gap-1.5 bg-gray-100 p-1 rounded-2xl text-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDailyFilter('all');
+                      setVisibleDailyCount(DAILY_PAGE_SIZE);
+                      setExpandedDailyId(null);
+                    }}
+                    className={`py-1.5 px-1 rounded-xl font-bold text-[11px] transition cursor-pointer truncate ${
+                      dailyFilter === 'all' ? 'bg-white text-[#15803d] shadow-xs' : 'text-gray-500'
+                    }`}
+                  >
+                    ทั้งหมด ({dailyRecords.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDailyFilter('present');
+                      setVisibleDailyCount(DAILY_PAGE_SIZE);
+                      setExpandedDailyId(null);
+                    }}
+                    className={`py-1.5 px-1 rounded-xl font-bold text-[11px] transition cursor-pointer truncate ${
+                      dailyFilter === 'present' ? 'bg-white text-emerald-700 shadow-xs' : 'text-gray-500'
+                    }`}
+                  >
+                    ตรงเวลา ({onTimeDailyCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDailyFilter('late');
+                      setVisibleDailyCount(DAILY_PAGE_SIZE);
+                      setExpandedDailyId(null);
+                    }}
+                    className={`py-1.5 px-1 rounded-xl font-bold text-[11px] transition cursor-pointer truncate ${
+                      dailyFilter === 'late' ? 'bg-white text-orange-600 shadow-xs' : 'text-gray-500'
+                    }`}
+                  >
+                    มาสาย ({lateDailyCount})
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* รายการรายวัน (เลื่อนดูภายในป๊อปอัปได้) */}
+            <div className="p-4 overflow-y-auto overscroll-contain flex-1 space-y-2.5">
+              {filteredDailyRecords.length === 0 ? (
+                <div className="bg-gray-50 p-8 rounded-2xl border border-gray-100 text-center text-xs sm:text-sm text-gray-400">
+                  {dailyRecords.length === 0
+                    ? 'ยังไม่มีประวัติการลงเวลาในช่วงวันที่เลือก'
+                    : 'ไม่พบรายการลงเวลาตามตัวกรองที่เลือก'}
+                </div>
+              ) : (
+                <>
+                  <div className="divide-y divide-gray-100">
+                    {visibleDailyRecords.map((item) => {
+                      const isExpanded = expandedDailyId === item.id;
+                      return (
+                        <div key={item.id} className="py-2.5 first:pt-0.5 last:pb-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedDailyId(isExpanded ? null : item.id)}
+                            className="w-full text-left flex items-start justify-between gap-2.5 rounded-2xl p-1.5 -mx-1.5 hover:bg-gray-50/80 transition cursor-pointer"
+                          >
+                            <div className="min-w-0 space-y-1 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-bold text-gray-800 text-xs sm:text-sm">
+                                  {formatWorkDateThai(item.workDate)}
+                                </span>
+                                <span className="text-[10px] text-gray-400">
+                                  (กะ {item.shiftStart}
+                                  {item.shiftEnd ? `–${item.shiftEnd}` : ''})
+                                </span>
+                                {item.lateMinutes > 0 ? (
+                                  <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-orange-50 text-orange-700 border border-orange-200/70">
+                                    สาย {item.lateMinutes} น.
+                                  </span>
+                                ) : (
+                                  <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200/70">
+                                    ปกติ
+                                  </span>
+                                )}
+                                {item.otAmount > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-teal-50 text-teal-700 border border-teal-200/70">
+                                    OT +฿{item.otAmount.toFixed(2)}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-x-1.5 text-xs font-mono text-gray-600">
+                                <span className="font-semibold text-gray-700">
+                                  {formatTimeShort(item.clockIn)}
+                                </span>
+                                <span className="text-gray-300">–</span>
+                                {item.clockOut ? (
+                                  <span className="font-semibold text-gray-700">
+                                    {formatTimeShort(item.clockOut)} น.
+                                  </span>
+                                ) : (
+                                  <span className="font-sans text-[11px] font-semibold text-amber-600">
+                                    ยังไม่ลงเวลาออก
+                                  </span>
+                                )}
+                                {!item.isIncomplete && (
+                                  <span className="font-sans text-[11px] text-gray-400">
+                                    ({item.hoursWorked} ชม.)
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center space-x-1.5 shrink-0 pt-0.5">
+                              <div className="text-right">
+                                <span className="font-extrabold font-mono text-sm sm:text-base text-[#15803d] block leading-tight">
+                                  ฿{item.netPay.toFixed(2)}
+                                </span>
+                                <span className="text-[10px] text-gray-400 block">สุทธิวันนี้</span>
+                              </div>
+                              {isExpanded ? (
+                                <ChevronUp size={16} className="text-gray-400 shrink-0" />
+                              ) : (
+                                <ChevronDown size={16} className="text-gray-400 shrink-0" />
+                              )}
+                            </div>
+                          </button>
+
+                          {isExpanded && (
+                            <div className="mt-2 bg-gray-50 border border-gray-100 rounded-2xl p-3 space-y-1.5 text-xs">
+                              <div className="flex justify-between items-center gap-2 text-gray-600">
+                                <span>
+                                  {isPartTime
+                                    ? `ค่าจ้างพื้นฐาน (${item.hoursWorked} ชม. × ฿${rateVal})`
+                                    : `ค่าจ้างรายวัน (฿${rateVal})`}
+                                </span>
+                                <span className="font-mono font-bold text-gray-800 shrink-0">
+                                  ฿{item.basePay.toFixed(2)}
+                                </span>
+                              </div>
+
+                              {item.otItems.length > 0 && (
+                                <div className="space-y-1 pt-0.5">
+                                  {item.otItems.map((ot) => (
+                                    <div
+                                      key={ot.id}
+                                      className="flex justify-between items-center gap-2 text-teal-700"
+                                    >
+                                      <span className="truncate">
+                                        ค่าล่วงเวลา (OT){ot.note ? ` • ${ot.note}` : ''}
+                                      </span>
+                                      <span className="font-mono font-bold shrink-0">
+                                        +฿{Number(ot.amount || 0).toFixed(2)}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              {item.latePenalty > 0 && (
+                                <div className="flex justify-between items-center gap-2 text-orange-600">
+                                  <span>
+                                    หักมาสาย ({item.lateMinutes} นาที × ฿{penaltyRateVal})
+                                  </span>
+                                  <span className="font-mono font-bold shrink-0">
+                                    -฿{item.latePenalty.toFixed(2)}
+                                  </span>
+                                </div>
+                              )}
+
+                              {isPartTime && item.isIncomplete && (
+                                <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200/70 rounded-xl px-2.5 py-1.5">
+                                  ยังไม่ได้ลงเวลาออกงาน จึงยังไม่นำชั่วโมงของวันนี้มาคำนวณค่าจ้าง
+                                </p>
+                              )}
+
+                              <div className="pt-1.5 mt-1 border-t border-gray-200/80 flex justify-between items-center font-bold text-gray-800">
+                                <span>รวมสุทธิวันนี้</span>
+                                <span className="font-mono text-[#15803d]">
+                                  ฿{item.netPay.toFixed(2)}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {remainingDailyCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setVisibleDailyCount((prev) => prev + DAILY_PAGE_SIZE)}
+                      className="w-full py-2.5 bg-emerald-50/70 hover:bg-emerald-100/70 text-[#15803d] font-bold text-xs rounded-2xl border border-emerald-200/80 flex items-center justify-center space-x-1 transition cursor-pointer"
+                    >
+                      <ChevronDown size={15} />
+                      <span>ดูเพิ่มเติม (เหลืออีก {remainingDailyCount} รายการ)</span>
+                    </button>
+                  )}
+
+                  {filteredDailyRecords.length > DAILY_PAGE_SIZE && remainingDailyCount === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVisibleDailyCount(DAILY_PAGE_SIZE);
+                        setExpandedDailyId(null);
+                      }}
+                      className="w-full py-2 text-gray-400 hover:text-gray-600 font-semibold text-xs flex items-center justify-center space-x-1 transition cursor-pointer"
+                    >
+                      <ChevronUp size={14} />
+                      <span>ย่อรายการ</span>
+                    </button>
+                  )}
+
+                  {(advanceAmount > 0 || unmatchedOtEntries.length > 0) && (
+                    <div className="pt-2 border-t border-gray-100 space-y-1 text-[11px] text-gray-500">
+                      {advanceAmount > 0 && (
+                        <p>
+                          • ยอดสุทธิรายวันยังไม่หักเงินเบิกล่วงหน้า (฿{advanceAmount.toFixed(2)}) ซึ่งถูกหักรวมในยอดสรุปรอบนี้แล้ว
+                        </p>
+                      )}
+                      {unmatchedOtEntries.length > 0 && (
+                        <p className="text-teal-700">
+                          • มีรายการ OT อีก {unmatchedOtEntries.length} รายการในวันที่ไม่มีประวัติลงเวลา (รวมอยู่ในยอดค่าโอทีด้านบนแล้ว)
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            {/* Footer ป๊อปอัป */}
+            <div className="p-4 bg-gray-50 border-t shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowDailyModal(false)}
+                className="w-full py-3 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl shadow-md transition text-xs sm:text-sm cursor-pointer"
               >
                 ปิดหน้าต่าง
               </button>

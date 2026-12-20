@@ -1,28 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React from 'react';
 import {
   FileText, Banknote, CheckCircle2, XCircle, AlertCircle,
-  Clock, Calendar, History, AlertTriangle, Camera, ChevronDown, X
+  Clock, Calendar, X
 } from 'lucide-react';
-import {
-  calculateLateMinutes,
-  calculateEntryHours,
-  toLocalDateStr
-} from '../../admin/payroll/payrollHelpers';
-
-const HISTORY_PAGE_SIZE = 15;
 
 export default function EmployeeActionModals({
   alertModal,
   onCloseAlert,
-  showAttendanceModal = false,
-  onCloseAttendanceModal,
-  selectedAttendanceMonth,
-  setSelectedAttendanceMonth,
-  attendanceHistory = [],
-  attendanceSchedulesMap = {},
-  loadingAttendanceHistory = false,
-  userProfile,
-  shopInfo,
   showLeaveModal,
   onCloseLeaveModal,
   leaveModalTab = 'form',
@@ -45,14 +29,6 @@ export default function EmployeeActionModals({
   onSubmitAdvance,
   submittingRequest = false
 }) {
-  const [attendanceFilter, setAttendanceFilter] = useState('all'); // 'all' | 'present' | 'late'
-  const [visibleHistoryCount, setVisibleHistoryCount] = useState(HISTORY_PAGE_SIZE);
-  const [previewSelfie, setPreviewSelfie] = useState(null);
-
-  useEffect(() => {
-    setVisibleHistoryCount(HISTORY_PAGE_SIZE);
-  }, [selectedAttendanceMonth, attendanceFilter, showAttendanceModal]);
-
   const filteredLeaves = myLeaves.filter((item) => {
     if (!selectedLeaveMonth) return true;
     const startMonth = (item.start_date || '').slice(0, 7);
@@ -70,42 +46,6 @@ export default function EmployeeActionModals({
     const createdMonth = (item.created_at || '').slice(0, 7);
     return createdMonth === selectedAdvanceMonth;
   });
-
-  // แปลงรายการลงเวลาของพนักงานพร้อมคำนวณสายและชั่วโมงทำงาน
-  const processedAttendance = attendanceHistory.map((entry) => {
-    const checkInTime = entry.clock_in || entry.created_at;
-    const checkOutTime = entry.clock_out || null;
-    const workDate = toLocalDateStr(checkInTime);
-    const daySched = attendanceSchedulesMap[workDate];
-    const effectiveStart =
-      daySched?.start_time || userProfile?.work_start || shopInfo?.default_work_start || '16:00';
-
-    const lateMinutes = calculateLateMinutes(checkInTime, effectiveStart);
-    const { hours, isIncomplete } = calculateEntryHours(entry);
-
-    return {
-      ...entry,
-      workDate,
-      shiftStart: effectiveStart,
-      checkInTime,
-      checkOutTime,
-      checkInPhoto: entry.check_in_photo || null,
-      checkOutPhoto: entry.check_out_photo || null,
-      lateMinutes,
-      hoursWorked: Number(hours.toFixed(2)),
-      isIncomplete,
-      statusType: lateMinutes > 0 ? 'late' : 'present'
-    };
-  });
-
-  const filteredAttendance = processedAttendance.filter((item) => {
-    if (attendanceFilter === 'present') return item.statusType === 'present';
-    if (attendanceFilter === 'late') return item.statusType === 'late';
-    return true;
-  });
-
-  const visibleAttendance = filteredAttendance.slice(0, visibleHistoryCount);
-  const remainingAttendanceCount = Math.max(0, filteredAttendance.length - visibleHistoryCount);
 
   const renderStatusPill = (status) => {
     if (status === 'approved') {
@@ -141,23 +81,6 @@ export default function EmployeeActionModals({
     });
   };
 
-  const formatWorkDateThai = (dateStr) => {
-    if (!dateStr) return '-';
-    const [y, m, d] = dateStr.split('-').map(Number);
-    return new Date(y, m - 1, d).toLocaleDateString('th-TH', {
-      weekday: 'short',
-      day: 'numeric',
-      month: 'short',
-      year: '2-digit'
-    });
-  };
-
-  const formatTimeShort = (isoStr) => {
-    if (!isoStr) return '--:--';
-    const d = new Date(isoStr);
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  };
-
   return (
     <>
       {/* CUSTOM ALERT POPUP (อยู่ชั้นบนสุด z-[60] เสมอ) */}
@@ -191,216 +114,6 @@ export default function EmployeeActionModals({
             >
               ตกลง
             </button>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL แสดงรูปเซลฟี่ลงเวลา (ชั้นบนสุด z-[65]) */}
-      {previewSelfie && (
-        <div
-          onClick={() => setPreviewSelfie(null)}
-          className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-[65]"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="bg-white rounded-3xl overflow-hidden max-w-sm sm:max-w-md w-full shadow-2xl"
-          >
-            <div className="bg-[#15803d] text-white px-4 py-3 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <h4 className="font-bold text-sm truncate">{previewSelfie.title}</h4>
-                <p className="text-[11px] text-emerald-100 truncate">{previewSelfie.subtitle}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPreviewSelfie(null)}
-                className="w-8 h-8 bg-white/15 hover:bg-white/25 rounded-full flex items-center justify-center cursor-pointer shrink-0 transition"
-              >
-                <X size={15} />
-              </button>
-            </div>
-            <div className="bg-black flex items-center justify-center max-h-[65dvh]">
-              <img src={previewSelfie.url} alt={previewSelfie.title} className="w-full max-h-[65dvh] object-contain" />
-            </div>
-            <div className="p-3 bg-white">
-              <button
-                type="button"
-                onClick={() => setPreviewSelfie(null)}
-                className="w-full py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-800 font-bold rounded-xl text-xs cursor-pointer transition"
-              >
-                ปิดรูปภาพ
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL ประวัติการลงเวลาเข้า-ออกงานของพนักงาน */}
-      {showAttendanceModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200">
-          <div className="bg-white w-full max-w-md sm:max-w-lg rounded-t-3xl sm:rounded-3xl p-4 sm:p-6 shadow-2xl space-y-3.5 text-xs sm:text-sm max-h-[90dvh] flex flex-col">
-            <div className="flex justify-between items-center gap-2 border-b pb-3 shrink-0">
-              <div className="flex items-center space-x-2 min-w-0">
-                <div className="w-8 h-8 bg-emerald-100 text-[#15803d] rounded-xl flex items-center justify-center shrink-0">
-                  <History size={18} />
-                </div>
-                <div className="min-w-0">
-                  <h3 className="font-extrabold text-gray-800 text-sm sm:text-base truncate">ประวัติการลงเวลาของฉัน</h3>
-                  <p className="text-[11px] text-gray-400">ทั้งหมด {processedAttendance.length} วันในเดือนนี้</p>
-                </div>
-              </div>
-              <button
-                onClick={onCloseAttendanceModal}
-                className="w-8 h-8 bg-gray-100 hover:bg-gray-200 text-gray-500 font-bold rounded-full flex items-center justify-center transition cursor-pointer shrink-0"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            {/* แถบเลือกเดือน */}
-            <div className="flex items-center justify-between gap-2 bg-emerald-50/70 p-2.5 rounded-2xl border border-emerald-100 shrink-0">
-              <div className="flex items-center space-x-1.5 text-[#15803d] font-bold text-xs whitespace-nowrap shrink-0">
-                <Calendar size={15} className="shrink-0" />
-                <span>เลือกเดือน:</span>
-              </div>
-              <input
-                type="month"
-                value={selectedAttendanceMonth}
-                onChange={(e) => e.target.value && setSelectedAttendanceMonth(e.target.value)}
-                className="bg-white border border-emerald-200 rounded-xl px-2.5 py-1 text-xs font-bold text-gray-800 focus:outline-none focus:border-emerald-600 cursor-pointer"
-              />
-            </div>
-
-            {/* Filter 3 สถานะ */}
-            <div className="grid grid-cols-3 gap-1.5 bg-gray-100 p-1 rounded-2xl shrink-0 text-center">
-              <button
-                type="button"
-                onClick={() => setAttendanceFilter('all')}
-                className={`py-1.5 px-1 rounded-xl font-bold text-[11px] transition cursor-pointer truncate ${
-                  attendanceFilter === 'all' ? 'bg-white text-[#15803d] shadow-xs' : 'text-gray-500'
-                }`}
-              >
-                ทั้งหมด ({processedAttendance.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setAttendanceFilter('present')}
-                className={`py-1.5 px-1 rounded-xl font-bold text-[11px] transition cursor-pointer truncate ${
-                  attendanceFilter === 'present' ? 'bg-white text-emerald-700 shadow-xs' : 'text-gray-500'
-                }`}
-              >
-                ตรงเวลา ({processedAttendance.filter((i) => i.statusType === 'present').length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setAttendanceFilter('late')}
-                className={`py-1.5 px-1 rounded-xl font-bold text-[11px] transition cursor-pointer truncate ${
-                  attendanceFilter === 'late' ? 'bg-white text-orange-600 shadow-xs' : 'text-gray-500'
-                }`}
-              >
-                มาสาย ({processedAttendance.filter((i) => i.statusType === 'late').length})
-              </button>
-            </div>
-
-            {/* รายการประวัติการลงเวลา */}
-            <div className="overflow-y-auto flex-1 space-y-2 pr-1">
-              {loadingAttendanceHistory ? (
-                <div className="text-center py-12 text-gray-400 text-xs">กำลังโหลดประวัติการลงเวลา...</div>
-              ) : visibleAttendance.length === 0 ? (
-                <div className="text-center py-12 bg-gray-50 rounded-2xl border border-gray-100 text-gray-400 text-xs">
-                  ไม่พบประวัติการลงเวลาในเงื่อนไขที่เลือก
-                </div>
-              ) : (
-                <>
-                  {visibleAttendance.map((item) => (
-                    <div
-                      key={item.id}
-                      className="p-3 rounded-2xl bg-gray-50 border border-gray-100 flex items-center justify-between gap-2 text-left"
-                    >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-x-1.5">
-                          <span className="font-extrabold text-gray-800 text-xs">
-                            {formatWorkDateThai(item.workDate)}
-                          </span>
-                          <span className="text-[10px] text-gray-400">(กะ {item.shiftStart})</span>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-x-1.5 text-[11px] font-mono">
-                          <span className="font-bold text-gray-700">{formatTimeShort(item.checkInTime)}</span>
-                          <span className="text-gray-300">–</span>
-                          <span className={item.checkOutTime ? 'font-bold text-gray-700' : 'text-amber-600 font-sans text-[10px] font-semibold'}>
-                            {item.checkOutTime ? formatTimeShort(item.checkOutTime) : 'ยังไม่ลงเวลาออก'}
-                          </span>
-                          {!item.isIncomplete && (
-                            <span className="text-gray-400 font-sans text-[10px]">
-- {item.hoursWorked} ชม.
-                            </span>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center space-x-1.5 shrink-0">
-                        {item.checkInPhoto && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPreviewSelfie({
-                                url: item.checkInPhoto,
-                                title: 'รูปเข้างาน',
-                                subtitle: `${formatWorkDateThai(item.workDate)} • เวลา ${formatTimeShort(item.checkInTime)} น.`
-                              })
-                            }
-                            title="ดูรูปเข้างาน"
-                            className="w-7 h-7 bg-emerald-100/80 hover:bg-emerald-200 text-[#15803d] rounded-lg flex items-center justify-center cursor-pointer transition"
-                          >
-                            <Camera size={13} />
-                          </button>
-                        )}
-
-                        {item.checkOutPhoto && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPreviewSelfie({
-                                url: item.checkOutPhoto,
-                                title: 'รูปออกงาน',
-                                subtitle: `${formatWorkDateThai(item.workDate)} • เวลา ${formatTimeShort(item.checkOutTime)} น.`
-                              })
-                            }
-                            title="ดูรูปออกงาน"
-                            className="w-7 h-7 bg-orange-100/80 hover:bg-orange-200 text-orange-700 rounded-lg flex items-center justify-center cursor-pointer transition"
-                          >
-                            <Camera size={13} />
-                          </button>
-                        )}
-
-                        {item.statusType === 'late' ? (
-                          <span className="px-2 py-1 rounded-lg text-[10px] font-bold bg-orange-100 text-orange-700 inline-flex items-center space-x-0.5">
-                            <AlertTriangle size={11} />
-                            <span>สาย {item.lateMinutes}น.</span>
-                          </span>
-                        ) : (
-                          <span className="px-2 py-1 rounded-lg text-[10px] font-bold bg-emerald-100 text-emerald-700 inline-flex items-center space-x-0.5">
-                            <CheckCircle2 size={11} />
-                            <span>ปกติ</span>
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-
-                  {remainingAttendanceCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setVisibleHistoryCount((prev) => prev + HISTORY_PAGE_SIZE)}
-                      className="w-full py-2.5 bg-white hover:bg-emerald-50 text-[#15803d] font-bold text-xs rounded-xl border border-emerald-200 flex items-center justify-center space-x-1 cursor-pointer transition"
-                    >
-                      <ChevronDown size={15} />
-                      <span>ดูเพิ่มเติม (เหลืออีก {remainingAttendanceCount} รายการ)</span>
-                    </button>
-                  )}
-                </>
-              )}
-            </div>
           </div>
         </div>
       )}

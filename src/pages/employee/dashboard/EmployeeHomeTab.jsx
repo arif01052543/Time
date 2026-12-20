@@ -2,7 +2,7 @@ import React from 'react';
 import {
   Clock, LogOut, MapPin, FileText, Banknote,
   CheckCircle2, ArrowRight, ArrowLeft,
-  Store, Coffee, CalendarClock, ArrowLeftRight, Camera, History
+  Store, Coffee, CalendarClock, ArrowLeftRight, Camera
 } from 'lucide-react';
 
 export default function EmployeeHomeTab({
@@ -24,7 +24,6 @@ export default function EmployeeHomeTab({
   formatTimeOnly,
   onLogout,
   onClockAction,
-  onOpenAttendanceHistory,
   onOpenScheduleModal,
   onOpenLeaveModal,
   onOpenAdvanceModal
@@ -268,35 +267,24 @@ export default function EmployeeHomeTab({
           </button>
         </div>
 
-        {/* 5. ปุ่มดูประวัติการลงเวลาย้อนหลัง & ตารางกะงาน (เรียงคู่กันบนจอคอมพิวเตอร์) */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-          <button
-            type="button"
-            onClick={onOpenAttendanceHistory}
-            className="w-full py-3 px-4 bg-white hover:bg-emerald-50/70 text-[#15803d] rounded-2xl border border-emerald-200/80 shadow-xs flex items-center justify-center space-x-2 text-xs sm:text-sm font-bold transition active:scale-[0.99] cursor-pointer"
-          >
-            <History size={16} className="shrink-0" />
-            <span>ดูประวัติการลงเวลาย้อนหลัง</span>
-          </button>
-
-          <button
-            onClick={onOpenScheduleModal}
-            className="w-full bg-white p-3.5 sm:p-4 rounded-2xl shadow-sm border border-purple-200/80 flex items-center justify-between gap-2 text-gray-800 hover:bg-purple-50/50 transition font-bold text-xs sm:text-sm active:scale-[0.99] cursor-pointer"
-          >
-            <div className="flex items-center space-x-2.5 min-w-0">
-              <div className="w-9 h-9 bg-purple-100 text-purple-700 rounded-xl flex items-center justify-center shrink-0">
-                <CalendarClock size={18} />
-              </div>
-              <div className="text-left min-w-0">
-                <span className="block font-extrabold text-gray-800 truncate">ตารางกะงาน & ขอโอน/สลับกะ</span>
-                <span className="block text-[10px] sm:text-xs text-gray-400 font-normal truncate">
-                  เช็กกะรายเดือน และส่งคำขอสลับหรือโอนกะกับเพื่อนร่วมงาน
-                </span>
-              </div>
+        {/* 5. ปุ่มตารางกะงาน & ขอโอน/สลับกะ */}
+        <button
+          onClick={onOpenScheduleModal}
+          className="w-full bg-white p-3.5 sm:p-4 rounded-2xl shadow-sm border border-purple-200/80 flex items-center justify-between gap-2 text-gray-800 hover:bg-purple-50/50 transition font-bold text-xs sm:text-sm active:scale-[0.99] cursor-pointer"
+        >
+          <div className="flex items-center space-x-2.5 min-w-0">
+            <div className="w-9 h-9 bg-purple-100 text-purple-700 rounded-xl flex items-center justify-center shrink-0">
+              <CalendarClock size={18} />
             </div>
-            <ArrowLeftRight size={16} className="text-purple-600 shrink-0" />
-          </button>
-        </div>
+            <div className="text-left min-w-0">
+              <span className="block font-extrabold text-gray-800 truncate">ตารางกะงาน & ขอโอน/สลับกะ</span>
+              <span className="block text-[10px] sm:text-xs text-gray-400 font-normal truncate">
+                เช็กกะรายเดือน และส่งคำขอสลับหรือโอนกะกับเพื่อนร่วมงาน
+              </span>
+            </div>
+          </div>
+          <ArrowLeftRight size={16} className="text-purple-600 shrink-0" />
+        </button>
 
         {/* ปุ่มยื่นใบลา & ขอเบิกเงิน */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
