@@ -52,6 +52,15 @@ export const toLocalDateStr = (isoStr) => {
   return new Date(d.getTime() - offset).toISOString().slice(0, 10);
 };
 
+// แปลงสตริง YYYY-MM-DD เป็นรูปแบบวันที่ไทยสั้นๆ โดยไม่คลาดเคลื่อนจาก Timezone
+export const formatThaiDate = (dateStr) => {
+  if (!dateStr) return '';
+  const parts = String(dateStr).slice(0, 10).split('-').map(Number);
+  if (parts.length !== 3 || parts.some(isNaN)) return String(dateStr);
+  const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+  return dt.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
+};
+
 // แปลง Data URL หรือ URL รูปภาพเป็น Blob
 const sourceToBlob = async (src) => {
   const res = await fetch(src);
@@ -145,7 +154,7 @@ export const generateEmployeePayslipDataUrl = ({
 
   // วาดที่ขนาดพิกเซลจริง 1:1 (ไม่ใช้ ctx.scale เพื่อป้องกันบั๊กพิกัดของ iOS Safari)
   const width = 1080;
-  const height = 1080;
+  const height = 1140;
   const cardMargin = 36;
   const innerLeft = cardMargin + 48;
   const innerRight = width - cardMargin - 48;
@@ -158,6 +167,8 @@ export const generateEmployeePayslipDataUrl = ({
 
   const isPartTime = emp.employment_type === 'part_time';
   const grossVal = paidData ? paidData.grossAmount : emp.grossSalary || 0;
+  const otVal = paidData ? paidData.otAmount || 0 : emp.otAmount || 0;
+  const otCount = emp.otEntries?.length || 0;
   const lateVal = paidData ? paidData.latePenalty : emp.latePenalty || 0;
   const advanceVal = paidData ? paidData.advanceDeduction : emp.advanceDeduction || 0;
   const netVal = paidData ? paidData.finalNet : emp.netSalary || 0;
@@ -301,6 +312,30 @@ export const generateEmployeePayslipDataUrl = ({
   ctx.fillStyle = '#0f172a';
   ctx.font = 'bold 27px -apple-system, BlinkMacSystemFont, sans-serif';
   drawRightTextSafe(ctx, grossFormatted, innerRight, y, 300);
+
+  // ค่าล่วงเวลา (OT)
+  y += 48;
+  const otFormatted = `${otVal > 0 ? '+' : ''}฿${Number(otVal).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  })}`;
+  ctx.font = 'bold 27px -apple-system, BlinkMacSystemFont, sans-serif';
+  const otW = ctx.measureText(otFormatted).width;
+
+  ctx.fillStyle = '#334155';
+  ctx.font = '25px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillText(
+    fitText(
+      ctx,
+      otCount > 0 ? `ค่าล่วงเวลา (OT) (${otCount} รายการ)` : 'ค่าล่วงเวลา (OT)',
+      innerWidth - otW - 32
+    ),
+    innerLeft,
+    y
+  );
+  ctx.fillStyle = otVal > 0 ? '#15803d' : '#64748b';
+  ctx.font = 'bold 27px -apple-system, BlinkMacSystemFont, sans-serif';
+  drawRightTextSafe(ctx, otFormatted, innerRight, y, 300);
 
   // รายการเงินหัก (-)
   y += 62;
@@ -464,6 +499,8 @@ export const exportPayrollTableImage = async ({
           ? '#15803d'
           : cellStr.startsWith('-') && cellStr.length > 1
           ? '#dc2626'
+          : cellStr.startsWith('+') && cellStr.length > 1
+          ? '#15803d'
           : '#334155';
       ctx.font =
         cIdx === 1 || cIdx === row.length - 1

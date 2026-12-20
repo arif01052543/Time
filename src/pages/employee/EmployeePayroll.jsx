@@ -2,13 +2,14 @@ import React, { useState, useEffect } from 'react';
 import { supabase, setActiveShopId } from '../../services/supabaseClient';
 import {
   ArrowLeft, Calendar, Clock, CheckCircle2,
-  Banknote, FileText, X, ChevronDown,
-  Home, Wallet, User, ChevronRight, FileCheck, Eye, Download
+  Banknote, FileText, X, ChevronDown, ChevronUp,
+  Home, Wallet, User, ChevronRight, FileCheck, Eye, Download, TrendingUp
 } from 'lucide-react';
 import {
   calculateLateMinutes,
   calculateEntryHours,
   toLocalDateStr,
+  formatThaiDate,
   generateEmployeePayslipDataUrl,
   downloadDataUrl
 } from '../admin/payroll/payrollHelpers';
@@ -89,6 +90,9 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
   const [lateMinutes, setLateMinutes] = useState(0);
   const [latePenalty, setLatePenalty] = useState(0);
   const [advanceAmount, setAdvanceAmount] = useState(0);
+  const [otEntries, setOtEntries] = useState([]);
+  const [otAmount, setOtAmount] = useState(0);
+  const [showOtDetails, setShowOtDetails] = useState(true);
 
   // ตัวเลขสรุปยอดเงิน
   const [grossSalary, setGrossSalary] = useState(0);
@@ -173,6 +177,18 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
           fetchEmployeePayrollData(true);
         }
       )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'ot_entries',
+          filter: `user_id=eq.${currentUser.id}`
+        },
+        () => {
+          fetchEmployeePayrollData(true);
+        }
+      )
       .subscribe();
 
     return () => {
@@ -196,6 +212,10 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
     setLateMinutes(summary.lateMinutes);
     setLatePenalty(summary.latePenalty);
     setAdvanceAmount(summary.advanceAmount);
+    const otList = summary.otEntries || [];
+    setOtEntries(otList);
+    setShowOtDetails(otList.length <= 3);
+    setOtAmount(summary.otAmount || 0);
     setGrossSalary(summary.grossSalary);
     setTotalNetSalary(summary.totalNetSalary);
     setPaidSlips(summary.paidSlips);
@@ -206,6 +226,10 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
   const fetchEmployeePayrollData = async (forceRefresh = false) => {
     const periodKey = getActivePeriodKey();
     const cacheKey = `${currentUser.id}_${targetShopId || 'all'}_${selectedMonth}_${periodKey}`;
+
+    if (targetShopId) {
+      setActiveShopId(targetShopId);
+    }
 
     if (!forceRefresh && empPayrollCache[cacheKey]) {
       applySummaryState(empPayrollCache[cacheKey]);
@@ -255,24 +279,58 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         .lte('created_at', endIso);
       if (targetShopId) advQuery = advQuery.eq('shop_id', targetShopId);
 
+      let otQuery = supabase
+        .from('ot_entries')
+        .select('id, ot_date, amount, note, created_at')
+        .eq('user_id', currentUser.id)
+        .gte('ot_date', startDateStr)
+        .lte('ot_date', endDateStr)
+        .order('ot_date', { ascending: true })
+        .order('created_at', { ascending: true });
+      if (targetShopId) otQuery = otQuery.eq('shop_id', targetShopId);
+
       // ไม่ดึง transfer_slip_url (รูปขนาดใหญ่) ออกมาตอนโหลดหน้าแรก ค่อยดึงตอนกดดูสลิป
       let slipQuery = supabase
         .from('payrolls')
-        .select('id, month, period, gross_amount, late_penalty, advance_deduction, net_amount, created_at')
+        .select('id, month, period, gross_amount, ot_amount, late_penalty, advance_deduction, net_amount, created_at')
         .eq('user_id', currentUser.id)
         .eq('month', selectedMonth)
         .eq('period', periodKey)
         .order('created_at', { ascending: false });
       if (targetShopId) slipQuery = slipQuery.eq('shop_id', targetShopId);
 
-      // ยิงทั้ง 5 คำสั่งพร้อมกันในรอบเดียว
-      const [schedRes, timeRes, leaveRes, advRes, slipRes] = await Promise.all([
+      // ยิงทั้ง 6 คำสั่งพร้อมกันในรอบเดียว
+      const [schedRes, timeRes, leaveRes, advRes, otRes, slipRes] = await Promise.all([
         schedQuery,
         timeQuery,
         leaveQuery,
         advQuery,
+        otQuery,
         slipQuery
       ]);
+
+      const otRows = otRes.error ? [] : otRes.data || [];
+
+      let slipRows = [];
+      if (slipRes.error) {
+        const errMsg = String(slipRes.error.message || '').toLowerCase();
+        if (errMsg.includes('ot_amount') || slipRes.error.code === '42703') {
+          let fallbackSlipQuery = supabase
+            .from('payrolls')
+            .select('id, month, period, gross_amount, late_penalty, advance_deduction, net_amount, created_at')
+            .eq('user_id', currentUser.id)
+            .eq('month', selectedMonth)
+            .eq('period', periodKey)
+            .order('created_at', { ascending: false });
+          if (targetShopId) fallbackSlipQuery = fallbackSlipQuery.eq('shop_id', targetShopId);
+          const fallbackSlipRes = await fallbackSlipQuery;
+          if (!fallbackSlipRes.error) slipRows = fallbackSlipRes.data || [];
+        } else {
+          throw slipRes.error;
+        }
+      } else {
+        slipRows = slipRes.data || [];
+      }
 
       const scheduleMap = {};
       (schedRes.data || []).forEach((s) => {
@@ -307,6 +365,9 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       });
 
       const totalAdv = (advRes.data || []).reduce((sum, item) => sum + Number(item.amount || 0), 0);
+      const totalOt = Number(
+        otRows.reduce((sum, item) => sum + Number(item.amount || 0), 0).toFixed(2)
+      );
 
       const rate = Number(currentUser.salary_rate) || 0;
       const penaltyRate = Number(currentUser.late_penalty_rate) || 0;
@@ -315,10 +376,9 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         ? Number((totalHours * rate).toFixed(2))
         : Number((workedCount * rate).toFixed(2));
       const penalty = Number((totalLateMins * penaltyRate).toFixed(2));
-      const net = Math.max(0, Number((gross - penalty - totalAdv).toFixed(2)));
+      const net = Math.max(0, Number((gross + totalOt - penalty - totalAdv).toFixed(2)));
 
-      const slipList = slipRes.data || [];
-      const paidSum = slipList.reduce((sum, item) => sum + Number(item.net_amount || 0), 0);
+      const paidSum = slipRows.reduce((sum, item) => sum + Number(item.net_amount || 0), 0);
       const remaining = Math.max(0, Number((net - paidSum).toFixed(2)));
 
       const summary = {
@@ -329,9 +389,11 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         lateMinutes: totalLateMins,
         latePenalty: penalty,
         advanceAmount: totalAdv,
+        otEntries: otRows,
+        otAmount: totalOt,
         grossSalary: gross,
         totalNetSalary: net,
-        paidSlips: slipList,
+        paidSlips: slipRows,
         totalPaidAmount: paidSum,
         remainingUnpaid: remaining
       };
@@ -399,6 +461,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
     const paidData = latestSlip
       ? {
           grossAmount: Number(latestSlip.gross_amount ?? grossSalary),
+          otAmount: Number(latestSlip.ot_amount ?? 0),
           latePenalty: Number(latestSlip.late_penalty ?? latePenalty),
           advanceDeduction: Number(latestSlip.advance_deduction ?? advanceAmount),
           finalNet: Number(latestSlip.net_amount ?? totalNetSalary)
@@ -413,6 +476,8 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         hoursWorked,
         lateMinutes,
         grossSalary,
+        otEntries,
+        otAmount,
         latePenalty,
         advanceDeduction: advanceAmount,
         netSalary: totalNetSalary
@@ -587,49 +652,61 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                 </div>
               </div>
 
-              {/* การ์ดสรุป 4 ช่อง */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
+              {/* การ์ดสรุป 5 ช่อง (รวมค่าโอที OT) */}
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5 sm:gap-3">
                 <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-100 shadow-sm flex items-center space-x-2.5 sm:space-x-3 min-w-0">
-                  <div className="w-9 h-9 sm:w-11 sm:h-11 bg-emerald-100/70 text-emerald-700 rounded-xl flex items-center justify-center shrink-0">
-                    <CheckCircle2 size={19} />
+                  <div className="w-9 h-9 sm:w-10 sm:h-10 bg-emerald-100/70 text-emerald-700 rounded-xl flex items-center justify-center shrink-0">
+                    <CheckCircle2 size={18} />
                   </div>
                   <div className="min-w-0">
                     <span className="text-[10px] sm:text-xs text-gray-400 block font-medium truncate">
                       {isPartTime ? 'ชั่วโมงทำงาน' : 'วันทำงาน'}
                     </span>
-                    <span className="text-sm sm:text-lg font-extrabold text-gray-800 font-mono truncate block">
+                    <span className="text-sm sm:text-base font-extrabold text-gray-800 font-mono truncate block">
                       {isPartTime ? `${hoursWorked} ชม.` : `${daysWorked} วัน`}
                     </span>
                   </div>
                 </div>
 
                 <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-100 shadow-sm flex items-center space-x-2.5 sm:space-x-3 min-w-0">
-                  <div className="w-9 h-9 sm:w-11 sm:h-11 bg-purple-100/70 text-purple-700 rounded-xl flex items-center justify-center shrink-0">
-                    <Calendar size={19} />
+                  <div className="w-9 h-9 sm:w-10 sm:h-10 bg-purple-100/70 text-purple-700 rounded-xl flex items-center justify-center shrink-0">
+                    <Calendar size={18} />
                   </div>
                   <div className="min-w-0">
                     <span className="text-[10px] sm:text-xs text-gray-400 block font-medium truncate">วันลาอนุมัติ</span>
-                    <span className="text-sm sm:text-lg font-extrabold text-gray-800 font-mono truncate block">{leaveDays} วัน</span>
+                    <span className="text-sm sm:text-base font-extrabold text-gray-800 font-mono truncate block">{leaveDays} วัน</span>
                   </div>
                 </div>
 
                 <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-100 shadow-sm flex items-center space-x-2.5 sm:space-x-3 min-w-0">
-                  <div className="w-9 h-9 sm:w-11 sm:h-11 bg-orange-100/80 text-orange-700 rounded-xl flex items-center justify-center shrink-0">
-                    <Clock size={19} />
+                  <div className="w-9 h-9 sm:w-10 sm:h-10 bg-orange-100/80 text-orange-700 rounded-xl flex items-center justify-center shrink-0">
+                    <Clock size={18} />
                   </div>
                   <div className="min-w-0">
                     <span className="text-[10px] sm:text-xs text-gray-400 block font-medium truncate">เวลาสาย</span>
-                    <span className="text-sm sm:text-lg font-extrabold text-gray-800 font-mono truncate block">{lateMinutes} นาที</span>
+                    <span className="text-sm sm:text-base font-extrabold text-gray-800 font-mono truncate block">{lateMinutes} นาที</span>
                   </div>
                 </div>
 
                 <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-100 shadow-sm flex items-center space-x-2.5 sm:space-x-3 min-w-0">
-                  <div className="w-9 h-9 sm:w-11 sm:h-11 bg-blue-100/70 text-blue-700 rounded-xl flex items-center justify-center shrink-0">
-                    <Banknote size={19} />
+                  <div className="w-9 h-9 sm:w-10 sm:h-10 bg-blue-100/70 text-blue-700 rounded-xl flex items-center justify-center shrink-0">
+                    <Banknote size={18} />
                   </div>
                   <div className="min-w-0">
                     <span className="text-[10px] sm:text-xs text-gray-400 block font-medium truncate">เบิกล่วงหน้า</span>
-                    <span className="text-sm sm:text-lg font-extrabold text-gray-800 font-mono truncate block">฿{advanceAmount}</span>
+                    <span className="text-sm sm:text-base font-extrabold text-gray-800 font-mono truncate block">฿{advanceAmount}</span>
+                  </div>
+                </div>
+
+                <div className="col-span-2 md:col-span-1 bg-white p-3.5 sm:p-4 rounded-2xl border border-teal-100 shadow-sm flex items-center space-x-2.5 sm:space-x-3 min-w-0">
+                  <div className="w-9 h-9 sm:w-10 sm:h-10 bg-teal-100/80 text-teal-700 rounded-xl flex items-center justify-center shrink-0">
+                    <TrendingUp size={18} />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-[10px] sm:text-xs text-gray-400 block font-medium truncate">ค่าโอที (OT)</span>
+                    <span className="text-sm sm:text-base font-extrabold text-[#15803d] font-mono truncate block">
+                      {otAmount > 0 ? `+฿${otAmount.toFixed(2)}` : '฿0.00'}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -653,6 +730,53 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                     </span>
                     <span className="font-bold font-mono text-gray-800 shrink-0">฿{grossSalary.toFixed(2)}</span>
                   </div>
+
+                  {otAmount > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between items-center gap-2 text-teal-700">
+                        <div className="flex items-center flex-wrap gap-1.5 min-w-0">
+                          <span>ค่าล่วงเวลา (OT)</span>
+                          {otEntries.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setShowOtDetails((prev) => !prev)}
+                              className="inline-flex items-center space-x-0.5 text-[10px] text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 px-1.5 py-0.5 rounded-md font-bold transition cursor-pointer"
+                            >
+                              <span>{showOtDetails ? `ซ่อน (${otEntries.length})` : `ดู (${otEntries.length} รายการ)`}</span>
+                              {showOtDetails ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                            </button>
+                          )}
+                        </div>
+                        <span className="font-bold font-mono shrink-0">+฿{otAmount.toFixed(2)}</span>
+                      </div>
+
+                      {otEntries.length > 0 && showOtDetails && (
+                        <>
+                          <div className="bg-teal-50/70 border border-teal-100 rounded-xl p-2.5 pr-2 space-y-1.5 max-h-36 overflow-y-auto">
+                            {otEntries.map((item) => (
+                              <div
+                                key={item.id}
+                                className="flex justify-between items-center gap-2 text-[11px] text-teal-900"
+                              >
+                                <span className="truncate">
+                                  • {formatThaiDate(item.ot_date)}
+                                  {item.note ? ` (${item.note})` : ''}
+                                </span>
+                                <span className="font-mono font-bold text-[#15803d] shrink-0">
+                                  +฿{Number(item.amount || 0).toFixed(2)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                          {otEntries.length > 4 && (
+                            <p className="text-[10px] text-teal-600/80 text-right">
+                              เลื่อนในกรอบเพื่อดูครบทั้ง {otEntries.length} รายการ
+                            </p>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
 
                   {latePenalty > 0 && (
                     <div className="flex justify-between items-center gap-2 text-orange-600">
@@ -742,7 +866,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         </div>
       </div>
 
-      {/* MODAL แสดงสลิปการโอนเงิน + รายละเอียดรายการหัก */}
+      {/* MODAL แสดงสลิปการโอนเงิน + รายละเอียดรายการเงินได้/รายการหัก */}
       {showSlipModal && selectedSlip && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200">
           <div className="bg-white w-full max-w-md rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col max-h-[88vh] overflow-hidden">
@@ -785,6 +909,14 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                   <span>ค่าจ้างพื้นฐาน:</span>
                   <span className="font-mono font-bold text-gray-800 shrink-0">
                     ฿{Number(selectedSlip.gross_amount || 0).toFixed(2)}
+                  </span>
+                </div>
+                <div className="flex justify-between items-center gap-2 text-teal-700">
+                  <span>ค่าล่วงเวลา (OT):</span>
+                  <span className="font-mono font-bold shrink-0">
+                    {Number(selectedSlip.ot_amount || 0) > 0
+                      ? `+฿${Number(selectedSlip.ot_amount || 0).toFixed(2)}`
+                      : '฿0.00'}
                   </span>
                 </div>
                 <div className="flex justify-between items-center gap-2 text-red-600">

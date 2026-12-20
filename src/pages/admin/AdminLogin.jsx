@@ -196,7 +196,7 @@ export default function AdminLogin({ onLoginSuccess, onSwitchToEmployee }) {
         <div className="bg-white p-6 sm:p-8 rounded-3xl shadow-md border border-emerald-950/10 -mt-6 sm:-mt-8 relative z-10">
           <div className="text-center mb-6">
             <h2 className="font-extrabold text-emerald-950 text-xl sm:text-2xl">เข้าสู่ระบบเจ้าของร้าน</h2>
-            <p className="text-xs text-gray-400 mt-1">กรอกชื่อผู้ใช้งานและรหัสผ่านผู้ดูแลระบบ</p>
+            <p className="text-xs text-gray-400 mt-1">กรอกชื่อผู้ใช้งานและรหัสผ่าน</p>
           </div>
 
           {errorMsg && (
@@ -264,7 +264,7 @@ export default function AdminLogin({ onLoginSuccess, onSwitchToEmployee }) {
                   {rememberMe && <Check size={14} strokeWidth={3} />}
                 </button>
                 <span className="text-xs sm:text-sm font-semibold text-gray-700 group-hover:text-emerald-950">
-                  จดจำรหัส & เข้าสู่ระบบอัตโนมัติ
+                  จดจำรหัสผ่าน
                 </span>
               </label>
             </div>
@@ -283,7 +283,7 @@ export default function AdminLogin({ onLoginSuccess, onSwitchToEmployee }) {
 
       {/* Footer ด้านล่างสุด */}
       <div className="w-full p-4 text-center text-xs text-gray-400 shrink-0">
-        TIME TRACK © Owner & Admin Management
+        TIME TRACK © Owner 2026 • <span className="font-mono">v1.0.0</span>
       </div>
 
     </div>

@@ -60,6 +60,7 @@ export default function PayrollSummaryReportModal({
     const isPartTime = emp.employment_type === 'part_time';
     const workText = isPartTime ? `${emp.hoursWorked} ชม.` : `${emp.daysWorked} วัน`;
     const gross = paid ? paid.grossAmount : emp.grossSalary;
+    const ot = paid ? Number(paid.otAmount || 0) : Number(emp.otAmount || 0);
     const late = paid ? paid.latePenalty : emp.latePenalty;
     const adv = paid ? paid.advanceDeduction : emp.advanceDeduction;
     const net = paid ? paid.finalNet : emp.netSalary;
@@ -73,12 +74,14 @@ export default function PayrollSummaryReportModal({
         isPartTime ? 'พาร์ทไทม์' : 'ประจำ',
         workText,
         gross.toFixed(2),
+        ot > 0 ? `+${ot.toFixed(2)}` : '0.00',
         late > 0 ? `-${late.toFixed(2)}` : '0.00',
         adv > 0 ? `-${adv.toFixed(2)}` : '0.00',
         statusText,
         net.toFixed(2)
       ],
       gross,
+      ot,
       late,
       adv,
       net
@@ -86,6 +89,7 @@ export default function PayrollSummaryReportModal({
   });
 
   const sumMonthlyGross = monthlyRows.reduce((s, r) => s + r.gross, 0);
+  const sumMonthlyOt = monthlyRows.reduce((s, r) => s + r.ot, 0);
   const sumMonthlyLate = monthlyRows.reduce((s, r) => s + r.late, 0);
   const sumMonthlyAdv = monthlyRows.reduce((s, r) => s + r.adv, 0);
   const sumMonthlyNet = monthlyRows.reduce((s, r) => s + r.net, 0);
@@ -125,7 +129,7 @@ export default function PayrollSummaryReportModal({
       exportPayrollTableImage({
         title: `ตารางสรุปเงินเดือนพนักงาน - ร้าน${shopName}`,
         subtitle: `ประจำเดือน: ${selectedMonth} | งวด: ${currentPeriodLabel}`,
-        headers: ['ลำดับ', 'ชื่อพนักงาน', 'ประเภท', 'เวลาทำงาน', 'ค่าจ้างรวม', 'หักสาย', 'หักเบิก', 'สถานะ', 'รับสุทธิ (บาท)'],
+        headers: ['ลำดับ', 'ชื่อพนักงาน', 'ประเภท', 'เวลาทำงาน', 'ค่าจ้างรวม', 'ค่า OT', 'หักสาย', 'หักเบิก', 'สถานะ', 'รับสุทธิ (บาท)'],
         rows: monthlyRows.map((r) => r.cells),
         footerRow: [
           '',
@@ -133,6 +137,7 @@ export default function PayrollSummaryReportModal({
           '',
           '',
           sumMonthlyGross.toFixed(2),
+          sumMonthlyOt > 0 ? `+${sumMonthlyOt.toFixed(2)}` : '0.00',
           sumMonthlyLate > 0 ? `-${sumMonthlyLate.toFixed(2)}` : '0.00',
           sumMonthlyAdv > 0 ? `-${sumMonthlyAdv.toFixed(2)}` : '0.00',
           '',
@@ -143,7 +148,7 @@ export default function PayrollSummaryReportModal({
     } else {
       exportPayrollTableImage({
         title: `รายงานสรุปยอดจ่ายเงินเดือนรายปี ${selectedYear} - ร้าน${shopName}`,
-        subtitle: `สรุปยอดโอนจ่ายสุทธิแยกตามรายเดือน (มกราคม - ธันวาคม ${selectedYear})`,
+        subtitle: `สรุปยอดโอนจ่ายสุทธิ (รวมค่า OT) แยกตามรายเดือน (มกราคม - ธันวาคม ${selectedYear})`,
         headers: ['ลำดับ', 'ชื่อพนักงาน', ...shortMonths, 'รวมทั้งปี (บาท)'],
         rows: yearlyRows.map((r) => r.cells),
         footerRow: [
@@ -250,6 +255,7 @@ export default function PayrollSummaryReportModal({
                     <th className="border border-gray-300 px-3 py-2.5 text-center">ประเภท</th>
                     <th className="border border-gray-300 px-3 py-2.5 text-right">เวลาทำงาน</th>
                     <th className="border border-gray-300 px-3 py-2.5 text-right">ค่าจ้างรวม</th>
+                    <th className="border border-gray-300 px-3 py-2.5 text-right text-teal-800">ค่า OT</th>
                     <th className="border border-gray-300 px-3 py-2.5 text-right text-red-700">หักสาย</th>
                     <th className="border border-gray-300 px-3 py-2.5 text-right text-red-700">หักเบิก</th>
                     <th className="border border-gray-300 px-3 py-2.5 text-center">สถานะ</th>
@@ -266,21 +272,28 @@ export default function PayrollSummaryReportModal({
                       <td className="border border-gray-300 px-3 py-2 text-center text-gray-600">{r.cells[2]}</td>
                       <td className="border border-gray-300 px-3 py-2 text-right font-mono">{r.cells[3]}</td>
                       <td className="border border-gray-300 px-3 py-2 text-right font-mono">{r.cells[4]}</td>
-                      <td className="border border-gray-300 px-3 py-2 text-right font-mono text-red-600">{r.cells[5]}</td>
+                      <td
+                        className={`border border-gray-300 px-3 py-2 text-right font-mono ${
+                          r.ot > 0 ? 'text-[#15803d] font-bold' : 'text-gray-400'
+                        }`}
+                      >
+                        {r.cells[5]}
+                      </td>
                       <td className="border border-gray-300 px-3 py-2 text-right font-mono text-red-600">{r.cells[6]}</td>
+                      <td className="border border-gray-300 px-3 py-2 text-right font-mono text-red-600">{r.cells[7]}</td>
                       <td className="border border-gray-300 px-3 py-2 text-center">
                         <span
                           className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                            r.cells[7] === 'โอนแล้ว'
+                            r.cells[8] === 'โอนแล้ว'
                               ? 'bg-emerald-100 text-emerald-700'
                               : 'bg-amber-100 text-amber-700'
                           }`}
                         >
-                          {r.cells[7]}
+                          {r.cells[8]}
                         </span>
                       </td>
                       <td className="border border-gray-300 px-3 py-2 text-right font-mono font-extrabold text-[#15803d]">
-                        {r.cells[8]}
+                        {r.cells[9]}
                       </td>
                     </tr>
                   ))}
@@ -292,6 +305,9 @@ export default function PayrollSummaryReportModal({
                     </td>
                     <td className="border border-gray-300 px-3 py-2.5 text-right font-mono">
                       {sumMonthlyGross.toFixed(2)}
+                    </td>
+                    <td className="border border-gray-300 px-3 py-2.5 text-right font-mono text-[#15803d]">
+                      {sumMonthlyOt > 0 ? `+${sumMonthlyOt.toFixed(2)}` : '0.00'}
                     </td>
                     <td className="border border-gray-300 px-3 py-2.5 text-right font-mono text-red-700">
                       {sumMonthlyLate > 0 ? `-${sumMonthlyLate.toFixed(2)}` : '0.00'}

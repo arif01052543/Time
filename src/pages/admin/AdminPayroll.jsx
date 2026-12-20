@@ -3,13 +3,15 @@ import { supabase, setActiveShopId } from '../../services/supabaseClient';
 import {
   ArrowLeft, Calendar, ChevronDown, CheckCircle2,
   Banknote, FileText, Check, Home, Users,
-  Calculator, Settings, Clock, CalendarRange, FileSpreadsheet, Download
+  Calculator, Settings, Clock, CalendarRange, FileSpreadsheet,
+  Download, Plus, Trash2, X, AlertCircle, Loader2
 } from 'lucide-react';
 
 import {
   calculateLateMinutes,
   calculateEntryHours,
   toLocalDateStr,
+  formatThaiDate,
   generateEmployeePayslipDataUrl,
   downloadDataUrl
 } from './payroll/payrollHelpers';
@@ -44,6 +46,28 @@ const compressSlipImage = (file, maxWidth = 800, quality = 0.75) =>
     reader.readAsDataURL(file);
   });
 
+// คำนวณยอด OT และยอดรับสุทธิใหม่หลังเพิ่ม/ลบรายการ OT
+const recalcEmpWithOt = (emp, nextOtEntries) => {
+  const sorted = [...nextOtEntries].sort((a, b) => {
+    const dateCmp = String(a.ot_date || '').localeCompare(String(b.ot_date || ''));
+    if (dateCmp !== 0) return dateCmp;
+    return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+  });
+  const otAmount = Number(
+    sorted.reduce((sum, item) => sum + Number(item.amount || 0), 0).toFixed(2)
+  );
+  const netSalary = Math.max(
+    0,
+    Number((emp.grossSalary + otAmount - emp.latePenalty - emp.advanceDeduction).toFixed(2))
+  );
+  return {
+    ...emp,
+    otEntries: sorted,
+    otAmount,
+    netSalary
+  };
+};
+
 export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
   const [employees, setEmployees] = useState([]);
   const [filterType, setFilterType] = useState('full_time'); // 'full_time' | 'part_time'
@@ -72,10 +96,40 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
   const [showReportModal, setShowReportModal] = useState(false);
   const [previewSlipData, setPreviewSlipData] = useState(null); // { dataUrl, fileName, empName }
 
+  // สถานะรองรับโครงสร้างฐานข้อมูล OT และ Modal จัดการค่า OT รายวัน
+  const [otTableReady, setOtTableReady] = useState(true);
+  const [payrollOtColReady, setPayrollOtColReady] = useState(true);
+  const [otSchemaNote, setOtSchemaNote] = useState('');
+  const [otModalEmp, setOtModalEmp] = useState(null);
+  const [otFormDate, setOtFormDate] = useState('');
+  const [otFormAmount, setOtFormAmount] = useState('');
+  const [otFormNote, setOtFormNote] = useState('');
+  const [savingOt, setSavingOt] = useState(false);
+  const [deletingOtId, setDeletingOtId] = useState('');
+  const [otFeedback, setOtFeedback] = useState(null); // { type: 'success' | 'info' | 'error', text: string }
+  const [lastAddedOtId, setLastAddedOtId] = useState('');
+
   const [paidRecords, setPaidRecords] = useState({});
-  const [successToast, setSuccessToast] = useState(false);
+  const [toastMessage, setToastMessage] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [transferSlip, setTransferSlip] = useState(null);
+
+  useEffect(() => {
+    if (!otFeedback || otFeedback.type === 'error') return;
+    const timer = setTimeout(() => setOtFeedback(null), 4000);
+    return () => clearTimeout(timer);
+  }, [otFeedback]);
+
+  useEffect(() => {
+    if (!lastAddedOtId) return;
+    const timer = setTimeout(() => setLastAddedOtId(''), 4000);
+    return () => clearTimeout(timer);
+  }, [lastAddedOtId]);
+
+  const showToast = (msg) => {
+    setToastMessage(msg);
+    setTimeout(() => setToastMessage(''), 3000);
+  };
 
   const handleMonthChange = (newMonth) => {
     setSelectedMonth(newMonth);
@@ -142,7 +196,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
     loadAllPayrollData();
   }, [selectedBranch, selectedMonth, selectedPeriod, customStart, customEnd]);
 
-  // ดึงข้อมูลทั้งหมดพร้อมกันในรอบเดียว (ตัดรูป Base64 ออกทั้งหมดเพื่อให้คำนวณและแสดงผลทันที)
+  // ดึงข้อมูลทั้งหมดพร้อมกันในรอบเดียว (ตัดรูป Base64 ออกเพื่อให้คำนวณและแสดงผลทันที)
   const loadAllPayrollData = async () => {
     if (!selectedBranch?.id) {
       setEmployees([]);
@@ -170,8 +224,8 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
       const startDateStr = toLocalDateStr(startIso);
       const endDateStr = toLocalDateStr(endIso);
 
-      // จังหวะที่ 1: ยิง 5 ตารางพร้อมกันทีเดียว (ไม่ดึง avatar_url, qr_code_url, transfer_slip_url)
-      const [empRes, schedRes, timeRes, advRes, paidRes] = await Promise.all([
+      // จังหวะที่ 1: ยิง 6 ตารางพร้อมกันทีเดียว (รวม ot_entries และ payrolls.ot_amount)
+      const [empRes, schedRes, timeRes, advRes, otRes, paidRes] = await Promise.all([
         supabase
           .from('users')
           .select('id, name, position, employment_type, salary_rate, late_penalty_rate, work_start, bank_name, bank_account_no, bank_account_name, status')
@@ -197,14 +251,67 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
           .gte('created_at', startIso)
           .lte('created_at', endIso),
         supabase
+          .from('ot_entries')
+          .select('id, user_id, ot_date, amount, note, created_at')
+          .eq('shop_id', shopId)
+          .gte('ot_date', startDateStr)
+          .lte('ot_date', endDateStr)
+          .order('ot_date', { ascending: true })
+          .order('created_at', { ascending: true }),
+        supabase
           .from('payrolls')
-          .select('id, user_id, created_at, gross_amount, late_penalty, advance_deduction, net_amount')
+          .select('id, user_id, created_at, gross_amount, ot_amount, late_penalty, advance_deduction, net_amount')
           .eq('month', selectedMonth)
           .eq('period', periodKey)
           .eq('shop_id', shopId)
       ]);
 
       if (empRes.error) throw empRes.error;
+
+      // ตรวจสอบความพร้อมของตาราง ot_entries
+      let otRows = [];
+      let nextOtTableReady = true;
+      let schemaIssueText = '';
+      if (otRes.error) {
+        nextOtTableReady = false;
+        const msg = String(otRes.error.message || '').toLowerCase();
+        if (otRes.error.code === '42501' || msg.includes('permission')) {
+          schemaIssueText = 'ติดสิทธิ์การเข้าถึง (RLS) ตาราง ot_entries กรุณาตั้งค่า Policy ให้ตรงกับตาราง payrolls';
+        } else {
+          schemaIssueText = 'ยังไม่พบตาราง ot_entries ในฐานข้อมูล กรุณารันคำสั่ง SQL สร้างตารางก่อนใช้งานการเพิ่ม OT';
+        }
+      } else {
+        otRows = otRes.data || [];
+      }
+
+      // ตรวจสอบความพร้อมของคอลัมน์ ot_amount ใน payrolls (Fallback กันหน้าขาว)
+      let paidRows = [];
+      let nextPayrollOtReady = true;
+      if (paidRes.error) {
+        const errMsg = String(paidRes.error.message || '').toLowerCase();
+        if (errMsg.includes('ot_amount') || paidRes.error.code === '42703') {
+          nextPayrollOtReady = false;
+          if (!schemaIssueText) {
+            schemaIssueText = 'ยังไม่พบคอลัมน์ ot_amount ในตาราง payrolls กรุณารันคำสั่ง ALTER TABLE เพิ่มคอลัมน์ก่อนบันทึกจ่ายเงิน';
+          }
+          const fallbackPaid = await supabase
+            .from('payrolls')
+            .select('id, user_id, created_at, gross_amount, late_penalty, advance_deduction, net_amount')
+            .eq('month', selectedMonth)
+            .eq('period', periodKey)
+            .eq('shop_id', shopId);
+          if (fallbackPaid.error) throw fallbackPaid.error;
+          paidRows = fallbackPaid.data || [];
+        } else {
+          throw paidRes.error;
+        }
+      } else {
+        paidRows = paidRes.data || [];
+      }
+
+      setOtTableReady(nextOtTableReady);
+      setPayrollOtColReady(nextPayrollOtReady);
+      setOtSchemaNote(schemaIssueText);
 
       // จัดกลุ่มข้อมูลลง Map ในหน่วยความจำ (เร็วระดับ O(1))
       const scheduleMap = {};
@@ -224,11 +331,18 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
         advancesByUser[adv.user_id].push(adv);
       });
 
+      const otByUser = {};
+      otRows.forEach((ot) => {
+        if (!otByUser[ot.user_id]) otByUser[ot.user_id] = [];
+        otByUser[ot.user_id].push(ot);
+      });
+
       const cachedAvatars = avatarCacheByShop[shopId] || {};
 
       const updatedEmps = (empRes.data || []).map((emp) => {
         const entries = entriesByUser[emp.id] || [];
         const advances = advancesByUser[emp.id] || [];
+        const otEntries = otByUser[emp.id] || [];
         const daysWorked = entries.length;
 
         let totalLateMinutes = 0;
@@ -251,6 +365,9 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
         const hoursWorked = Number(rawHoursWorked.toFixed(2));
         const approvedAdvancesCount = advances.length;
         const totalAdvances = advances.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+        const otAmount = Number(
+          otEntries.reduce((sum, item) => sum + Number(item.amount || 0), 0).toFixed(2)
+        );
 
         const rate = Number(emp.salary_rate) || 0;
         const isPartTime = emp.employment_type === 'part_time';
@@ -260,7 +377,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
           : Number((daysWorked * rate).toFixed(2));
 
         const latePenalty = Number((totalLateMinutes * (Number(emp.late_penalty_rate) || 0)).toFixed(2));
-        const net = Math.max(0, Number((gross - latePenalty - totalAdvances).toFixed(2)));
+        const net = Math.max(0, Number((gross + otAmount - latePenalty - totalAdvances).toFixed(2)));
 
         return {
           ...emp,
@@ -271,6 +388,8 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
           lateMinutes: totalLateMinutes,
           latePenalty,
           grossSalary: gross,
+          otEntries,
+          otAmount,
           advanceDeduction: totalAdvances,
           approvedAdvancesCount,
           netSalary: net
@@ -278,11 +397,12 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
       });
 
       const recordMap = {};
-      (paidRes.data || []).forEach((item) => {
+      paidRows.forEach((item) => {
         recordMap[item.user_id] = {
           id: item.id,
           paidAt: item.created_at,
           grossAmount: Number(item.gross_amount || 0),
+          otAmount: Number(item.ot_amount || 0),
           latePenalty: Number(item.late_penalty || 0),
           advanceDeduction: Number(item.advance_deduction || 0),
           finalNet: Number(item.net_amount || 0),
@@ -330,6 +450,163 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
     } catch (err) {
       console.error('Error calculating payroll:', err);
       setLoading(false);
+    }
+  };
+
+  // เปิดหน้าต่างเพิ่ม/ดูค่า OT รายวัน
+  const handleOpenOtModal = (emp) => {
+    const { start, end } = getDateRange();
+    const startStr = toLocalDateStr(start.toISOString());
+    const endStr = toLocalDateStr(end.toISOString());
+    const todayStr = toLocalDateStr(new Date().toISOString());
+    const defaultDate = todayStr >= startStr && todayStr <= endStr ? todayStr : startStr;
+
+    setOtModalEmp(emp);
+    setOtFormDate(defaultDate);
+    setOtFormAmount('');
+    setOtFormNote('');
+    setOtFeedback(null);
+    setLastAddedOtId('');
+  };
+
+  const handleCloseOtModal = () => {
+    setOtModalEmp(null);
+    setOtFeedback(null);
+    setLastAddedOtId('');
+  };
+
+  // อัปเดตรายการ OT ใน state & cache ทั้งหน้าหลัก, Modal สลิป และ Modal OT ทันที
+  const syncEmpOtUpdate = (empId, updater) => {
+    const periodKey = getActivePeriodKey();
+    const cacheKey = `${selectedBranch?.id}_${selectedMonth}_${periodKey}`;
+
+    setEmployees((prev) => {
+      const nextList = prev.map((emp) => {
+        if (emp.id !== empId) return emp;
+        return recalcEmpWithOt(emp, updater(emp.otEntries || []));
+      });
+      if (payrollCache[cacheKey]) {
+        payrollCache[cacheKey].employees = nextList;
+      }
+      return nextList;
+    });
+
+    setOtModalEmp((prev) =>
+      prev && prev.id === empId
+        ? recalcEmpWithOt(prev, updater(prev.otEntries || []))
+        : prev
+    );
+
+    setSelectedEmp((prev) =>
+      prev && prev.id === empId
+        ? recalcEmpWithOt(prev, updater(prev.otEntries || []))
+        : prev
+    );
+  };
+
+  // บันทึกรายการค่า OT ลงฐานข้อมูล
+  const handleAddOtEntry = async (e) => {
+    e.preventDefault();
+    if (savingOt || !otModalEmp || !selectedBranch?.id) return;
+    if (!otTableReady) {
+      setOtFeedback({
+        type: 'error',
+        text: otSchemaNote || 'กรุณารันคำสั่ง SQL สร้างตาราง ot_entries ใน Supabase ก่อนใช้งาน'
+      });
+      return;
+    }
+
+    const parsedAmount = Number(otFormAmount);
+    if (!otFormDate) {
+      setOtFeedback({ type: 'error', text: 'กรุณาเลือกวันที่เพิ่มค่า OT' });
+      return;
+    }
+    if (isNaN(parsedAmount) || parsedAmount <= 0) {
+      setOtFeedback({ type: 'error', text: 'กรุณากรอกจำนวนเงินค่า OT มากกว่า 0 บาท' });
+      return;
+    }
+
+    setSavingOt(true);
+    setOtFeedback(null);
+    setActiveShopId(selectedBranch.id);
+    try {
+      const { data, error } = await supabase
+        .from('ot_entries')
+        .insert([
+          {
+            shop_id: selectedBranch.id,
+            user_id: otModalEmp.id,
+            ot_date: otFormDate,
+            amount: Number(parsedAmount.toFixed(2)),
+            note: otFormNote.trim() || null
+          }
+        ])
+        .select('id, user_id, ot_date, amount, note, created_at')
+        .single();
+
+      if (error) throw error;
+
+      const { start, end } = getDateRange();
+      const startStr = toLocalDateStr(start.toISOString());
+      const endStr = toLocalDateStr(end.toISOString());
+      const inCurrentRange = otFormDate >= startStr && otFormDate <= endStr;
+
+      if (inCurrentRange) {
+        syncEmpOtUpdate(otModalEmp.id, (list) =>
+          list.some((item) => item.id === data.id) ? list : [...list, data]
+        );
+        setLastAddedOtId(data.id);
+        setOtFeedback({
+          type: 'success',
+          text: `บันทึกค่า OT วันที่ ${formatThaiDate(otFormDate)} (+฿${Number(data.amount).toFixed(2)}) เรียบร้อยแล้ว`
+        });
+        showToast(`เพิ่มค่า OT ฿${Number(data.amount).toFixed(2)} ให้ ${otModalEmp.name} เรียบร้อยแล้ว`);
+      } else {
+        setOtFeedback({
+          type: 'info',
+          text: `บันทึกค่า OT ฿${Number(data.amount).toFixed(2)} วันที่ ${formatThaiDate(otFormDate)} แล้ว (จะแสดงยอดเมื่อเปิดรอบวันที่ที่ครอบคลุมวันนั้น)`
+        });
+      }
+
+      setOtFormAmount('');
+      setOtFormNote('');
+    } catch (err) {
+      setOtFeedback({ type: 'error', text: 'เพิ่มค่า OT ไม่สำเร็จ: ' + err.message });
+    } finally {
+      setSavingOt(false);
+    }
+  };
+
+  // ลบรายการค่า OT
+  const handleDeleteOtEntry = async (entry) => {
+    if (!otModalEmp || !selectedBranch?.id || !entry?.id) return;
+    if (!window.confirm(`ยืนยันลบค่า OT วันที่ ${formatThaiDate(entry.ot_date)} จำนวน ฿${Number(entry.amount).toFixed(2)} ?`)) {
+      return;
+    }
+
+    setDeletingOtId(entry.id);
+    setOtFeedback(null);
+    setActiveShopId(selectedBranch.id);
+    try {
+      const { error } = await supabase
+        .from('ot_entries')
+        .delete()
+        .eq('id', entry.id)
+        .eq('shop_id', selectedBranch.id);
+
+      if (error) throw error;
+
+      syncEmpOtUpdate(otModalEmp.id, (list) => list.filter((item) => item.id !== entry.id));
+      if (lastAddedOtId === entry.id) setLastAddedOtId('');
+      setOtFeedback({
+        type: 'success',
+        text: `ลบค่า OT วันที่ ${formatThaiDate(entry.ot_date)} เรียบร้อยแล้ว`
+      });
+      showToast('ลบรายการค่า OT เรียบร้อยแล้ว');
+    } catch (err) {
+      setOtFeedback({ type: 'error', text: 'ลบรายการค่า OT ไม่สำเร็จ: ' + err.message });
+    } finally {
+      setDeletingOtId('');
     }
   };
 
@@ -418,17 +695,24 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
 
   const handleConfirmPayment = async () => {
     if (!selectedEmp || !selectedBranch?.id) return;
+    if (!payrollOtColReady) {
+      alert('กรุณารันคำสั่ง SQL เพิ่มคอลัมน์ ot_amount ในตาราง payrolls ก่อนกดยืนยันโอนเงิน');
+      return;
+    }
+
     setIsSaving(true);
     setActiveShopId(selectedBranch.id);
 
     try {
       const periodKey = getActivePeriodKey();
+      const otTotal = Number(selectedEmp.otAmount || 0);
       const payload = {
         user_id: selectedEmp.id,
         shop_id: selectedBranch.id,
         month: selectedMonth,
         period: periodKey,
         gross_amount: selectedEmp.grossSalary,
+        ot_amount: otTotal,
         bonus: 0,
         deduction: 0,
         late_penalty: selectedEmp.latePenalty,
@@ -450,6 +734,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
           id: data[0].id,
           paidAt: data[0].created_at,
           grossAmount: selectedEmp.grossSalary,
+          otAmount: otTotal,
           latePenalty: selectedEmp.latePenalty,
           advanceDeduction: selectedEmp.advanceDeduction,
           finalNet: selectedEmp.netSalary,
@@ -465,8 +750,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
       }
 
       setShowPayslipModal(false);
-      setSuccessToast(true);
-      setTimeout(() => setSuccessToast(false), 3000);
+      showToast('บันทึกการจ่ายเงินเดือนและส่งสลิปเรียบร้อยแล้ว');
     } catch (err) {
       alert('เกิดข้อผิดพลาดในการบันทึกสลิป: ' + err.message);
     } finally {
@@ -507,8 +791,19 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
     periodOptions.find((p) => p.key === selectedPeriod)?.label || 'เต็มเดือน (1 - สิ้นเดือน)';
 
   const { start: activeStart, end: activeEnd } = getDateRange();
+  const activeStartStr = toLocalDateStr(activeStart.toISOString());
+  const activeEndStr = toLocalDateStr(activeEnd.toISOString());
   const formatShortDate = (d) =>
     d.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
+
+  const isOtDateOutsideRange =
+    otFormDate && (otFormDate < activeStartStr || otFormDate > activeEndStr);
+  const otModalIsPaid = otModalEmp ? !!paidRecords[otModalEmp.id] : false;
+  const otModalTotal = otModalEmp
+    ? otModalIsPaid
+      ? Number(paidRecords[otModalEmp.id]?.otAmount || 0)
+      : Number(otModalEmp.otAmount || 0)
+    : 0;
 
   return (
     <div className="min-h-screen w-full bg-gray-50 flex flex-col relative overflow-x-hidden">
@@ -517,7 +812,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
         <div className="bg-[#15803d] px-4 py-4 sm:px-6 sm:py-5 lg:px-8 text-white rounded-b-[28px] sm:rounded-b-[36px] shadow-md sticky top-0 z-20 w-full">
           <div className="w-full max-w-7xl mx-auto space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
-              {/* แถวบน: ปุ่มย้อนกลับ + ชื่อหน้า & ชื่อร้าน (เห็นเต็มข้อความ 100%) */}
+              {/* แถวบน: ปุ่มย้อนกลับ + ชื่อหน้า & ชื่อร้าน */}
               <div className="flex items-center space-x-3 min-w-0 flex-1 text-left">
                 <button
                   onClick={onBack}
@@ -637,10 +932,20 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
 
         {/* คอนเทนเนอร์หลักเต็มพื้นที่ Responsive */}
         <div className="w-full max-w-7xl mx-auto p-4 sm:p-6 lg:p-8 space-y-4">
-          {successToast && (
+          {toastMessage && (
             <div className="p-3.5 bg-emerald-100 border border-emerald-300 text-[#15803d] rounded-2xl text-xs sm:text-sm font-bold flex items-center space-x-2 shadow-sm">
-              <CheckCircle2 size={18} />
-              <span>บันทึกการจ่ายเงินเดือนและส่งสลิปเรียบร้อยแล้ว</span>
+              <CheckCircle2 size={18} className="shrink-0" />
+              <span>{toastMessage}</span>
+            </div>
+          )}
+
+          {(!otTableReady || !payrollOtColReady) && otSchemaNote && (
+            <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl p-3.5 text-xs flex items-start space-x-2.5 text-left">
+              <AlertCircle size={17} className="text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold">ฐานข้อมูลระบบ OT ยังไม่พร้อมใช้งานครบ</p>
+                <p className="text-amber-800 mt-0.5">{otSchemaNote}</p>
+              </div>
             </div>
           )}
 
@@ -729,6 +1034,8 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
                   const paidData = paidRecords[emp.id];
                   const isPaid = !!paidData;
                   const netShow = isPaid ? paidData.finalNet : emp.netSalary;
+                  const otShow = isPaid ? Number(paidData.otAmount || 0) : Number(emp.otAmount || 0);
+                  const otCount = emp.otEntries?.length || 0;
                   const isEmpPartTime = emp.employment_type === 'part_time';
 
                   return (
@@ -770,7 +1077,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
                               </p>
                               {isEmpPartTime && emp.incompleteShifts > 0 && (
                                 <p className="text-[10px] text-amber-600 font-semibold mt-0.5">
-                                  - มี {emp.incompleteShifts} กะที่ยังไม่ลงเวลาออกงาน
+                                  • มี {emp.incompleteShifts} กะที่ยังไม่ลงเวลาออกงาน
                                 </p>
                               )}
                             </div>
@@ -797,6 +1104,16 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
                             <span className="font-semibold text-gray-700">฿{emp.grossSalary.toFixed(2)}</span>
                           </div>
 
+                          {otShow > 0 && (
+                            <div className="flex justify-between text-teal-700 font-medium">
+                              <span>
+                                ค่าล่วงเวลา (OT)
+                                {otCount > 0 ? ` (${otCount} รายการ)` : ''}
+                              </span>
+                              <span className="font-mono font-bold">+฿{otShow.toFixed(2)}</span>
+                            </div>
+                          )}
+
                           {emp.latePenalty > 0 && (
                             <div className="flex justify-between text-red-600 font-medium">
                               <span>หักมาสาย ({emp.lateMinutes} นาที)</span>
@@ -813,35 +1130,65 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
                         </div>
                       </div>
 
-                      {/* ปุ่มจัดการรายบุคคล + ปุ่มแสดงรูปสลิปก่อนบันทึก */}
-                      <div className="mt-4 flex items-center gap-2">
-                        {isPaid ? (
+                      {/* ปุ่มจัดการรายบุคคล + ปุ่มจัดการ OT + ปุ่มดูรูปสลิป */}
+                      <div className="mt-4 space-y-2">
+                        <div className="flex items-center gap-2">
+                          {isPaid ? (
+                            <button
+                              onClick={() => handleOpenModal(emp)}
+                              className="flex-1 py-2.5 bg-gray-50 hover:bg-gray-100 text-gray-700 font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 border border-gray-200 transition cursor-pointer"
+                            >
+                              <FileText size={16} className="text-emerald-700" />
+                              <span>ดูสลิปย้อนหลัง</span>
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => handleOpenModal(emp)}
+                              className="flex-1 py-2.5 bg-emerald-50 hover:bg-emerald-100 text-[#15803d] font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 border border-emerald-200/80 transition active:scale-[0.98] cursor-pointer"
+                            >
+                              <Banknote size={17} />
+                              <span>ตรวจสอบรายละเอียด & จ่ายเงิน</span>
+                            </button>
+                          )}
+
                           <button
-                            onClick={() => handleOpenModal(emp)}
-                            className="flex-1 py-2.5 bg-gray-50 hover:bg-gray-100 text-gray-700 font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 border border-gray-200 transition cursor-pointer"
+                            type="button"
+                            onClick={() => handlePreviewPayslipImage(emp)}
+                            title="ดูตัวอย่างรูปสลิปเงินเดือนก่อนบันทึก"
+                            className="py-2.5 px-3.5 bg-white hover:bg-emerald-50 text-[#15803d] font-bold rounded-2xl text-xs flex items-center justify-center space-x-1 border border-emerald-200 shadow-2xs transition active:scale-95 cursor-pointer shrink-0"
                           >
-                            <FileText size={16} className="text-emerald-700" />
-                            <span>ดูสลิปย้อนหลัง</span>
+                            <Download size={16} />
+                            <span className="hidden sm:inline">ดูรูปข้อมูลเงินเดือน</span>
+                          </button>
+                        </div>
+
+                        {!isPaid ? (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenOtModal(emp)}
+                            className="w-full py-2 bg-teal-50 hover:bg-teal-100 text-teal-800 font-bold rounded-2xl text-xs flex items-center justify-center space-x-1.5 border border-teal-200/80 transition active:scale-[0.98] cursor-pointer"
+                          >
+                            <Plus size={14} className="shrink-0" />
+                            <span>
+                              {otCount > 0
+                                ? `จัดการค่าโอที (${otCount} รายการ • ฿${otShow.toFixed(2)})`
+                                : 'เพิ่มค่าโอที'}
+                            </span>
                           </button>
                         ) : (
-                          <button
-                            onClick={() => handleOpenModal(emp)}
-                            className="flex-1 py-2.5 bg-emerald-50 hover:bg-emerald-100 text-[#15803d] font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 border border-emerald-200/80 transition active:scale-[0.98] cursor-pointer"
-                          >
-                            <Banknote size={17} />
-                            <span>ตรวจสอบรายละเอียด & จ่ายเงิน</span>
-                          </button>
+                          (otShow > 0 || otCount > 0) && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenOtModal(emp)}
+                              className="w-full py-2 bg-teal-50/60 hover:bg-teal-50 text-teal-800 font-semibold rounded-2xl text-xs flex items-center justify-center space-x-1.5 border border-teal-100 transition cursor-pointer"
+                            >
+                              <Calendar size={13} className="shrink-0" />
+                              <span>
+                                ดูรายการ OT ({otCount} รายการ • ฿{otShow.toFixed(2)})
+                              </span>
+                            </button>
+                          )
                         )}
-
-                        <button
-                          type="button"
-                          onClick={() => handlePreviewPayslipImage(emp)}
-                          title="ดูตัวอย่างรูปสลิปเงินเดือนก่อนบันทึก"
-                          className="py-2.5 px-3.5 bg-white hover:bg-emerald-50 text-[#15803d] font-bold rounded-2xl text-xs flex items-center justify-center space-x-1 border border-emerald-200 shadow-2xs transition active:scale-95 cursor-pointer shrink-0"
-                        >
-                          <Download size={16} />
-                          <span className="hidden sm:inline">ดูรูปข้อมูลเงินเดือน</span>
-                        </button>
                       </div>
                     </div>
                   );
@@ -866,6 +1213,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
         onDownloadQR={handleDownloadQR}
         onConfirmPayment={handleConfirmPayment}
         onPreviewPayslipImage={handlePreviewPayslipImage}
+        onOpenOtModal={handleOpenOtModal}
         isSaving={isSaving}
       />
 
@@ -888,6 +1236,218 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
         fileName={previewSlipData?.fileName}
         empName={previewSlipData?.empName}
       />
+
+      {/* Modal 4: เพิ่ม / จัดการค่าโอที (OT) รายวัน */}
+      {otModalEmp && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-[60] animate-in fade-in duration-200">
+          <div className="bg-white w-full max-w-md rounded-t-4xl sm:rounded-4xl shadow-2xl flex flex-col max-h-[88vh] overflow-hidden text-left">
+            <div className="p-4 px-5 border-b flex items-center justify-between gap-2 bg-white shrink-0">
+              <div className="min-w-0">
+                <h3 className="font-bold text-gray-800 text-base truncate">
+                  {otModalIsPaid ? 'รายการค่าโอที ' : 'เพิ่ม / จัดการค่าโอที'}
+                </h3>
+                <p className="text-xs text-teal-700 font-semibold truncate">
+                  {otModalEmp.name} • รอบ {formatShortDate(activeStart)} – {formatShortDate(activeEnd)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleCloseOtModal}
+                className="w-8 h-8 bg-gray-100 hover:bg-gray-200 text-gray-500 rounded-full flex items-center justify-center transition cursor-pointer shrink-0"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-xs sm:text-sm flex-1">
+              {/* สรุปยอดรวม OT ของรอบนี้ */}
+              <div className="bg-teal-50 border border-teal-200 rounded-2xl p-3.5 flex items-center justify-between">
+                <span className="text-teal-800 font-bold">ยอดรวม OT รอบนี้</span>
+                <span className="text-xl font-black text-[#15803d] font-mono">
+                  +฿{otModalTotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+
+              {/* แถบแจ้งเตือนสถานะบันทึก / ลบ ทันทีภายในหน้าต่างนี้ */}
+              {otFeedback && (
+                <div
+                  className={`rounded-2xl p-3 border text-xs font-bold flex items-start space-x-2 ${
+                    otFeedback.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-300 text-[#15803d]'
+                      : otFeedback.type === 'error'
+                      ? 'bg-red-50 border-red-300 text-red-700'
+                      : 'bg-amber-50 border-amber-300 text-amber-800'
+                  }`}
+                >
+                  {otFeedback.type === 'success' ? (
+                    <CheckCircle2 size={16} className="shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle size={16} className="shrink-0 mt-0.5" />
+                  )}
+                  <span className="leading-snug">{otFeedback.text}</span>
+                </div>
+              )}
+
+              {/* ฟอร์มเพิ่มค่า OT (แสดงเฉพาะงวดที่ยังไม่โอนเงิน) */}
+              {!otModalIsPaid ? (
+                <form
+                  onSubmit={handleAddOtEntry}
+                  className="bg-gray-50 border border-gray-200 rounded-2xl p-4 space-y-3"
+                >
+                  <p className="font-bold text-gray-800 text-xs sm:text-sm">เพิ่มรายการ OT ใหม่</p>
+
+                  {!otTableReady && (
+                    <div className="bg-amber-50 border border-amber-300 text-amber-800 rounded-xl p-2.5 text-[11px]">
+                      {otSchemaNote || 'ยังไม่พบตาราง ot_entries ใน Supabase'}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="min-w-0">
+                      <label className="block text-[11px] font-bold text-gray-600 mb-1">วันที่ *</label>
+                      <input
+                        type="date"
+                        value={otFormDate}
+                        onChange={(e) => setOtFormDate(e.target.value)}
+                        className="w-full min-w-0 max-w-full p-2.5 border border-gray-300 rounded-xl bg-white font-semibold focus:outline-none focus:border-teal-600 box-border appearance-none"
+                        required
+                      />
+                    </div>
+                    <div className="min-w-0">
+                      <label className="block text-[11px] font-bold text-gray-600 mb-1">จำนวนเงิน (บาท) *</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        inputMode="decimal"
+                        placeholder="เช่น 200"
+                        value={otFormAmount}
+                        onChange={(e) => setOtFormAmount(e.target.value)}
+                        className="w-full p-2.5 border border-gray-300 rounded-xl bg-white font-mono font-bold text-gray-800 focus:outline-none focus:border-teal-600 box-border"
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  {isOtDateOutsideRange && (
+                    <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-2.5 py-1.5">
+                      วันที่เลือกอยู่นอกรอบที่แสดงอยู่ (ระบบจะบันทึกไว้ตามวันที่เลือก และจะรวมยอดเมื่อเปิดรอบนั้น)
+                    </p>
+                  )}
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-gray-600 mb-1">หมายเหตุ (ไม่บังคับ)</label>
+                    <input
+                      type="text"
+                      placeholder="เช่น อยู่ช่วยปิดร้าน, กะเสริม"
+                      value={otFormNote}
+                      onChange={(e) => setOtFormNote(e.target.value)}
+                      className="w-full p-2.5 border border-gray-300 rounded-xl bg-white focus:outline-none focus:border-teal-600 box-border"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={savingOt || !otTableReady}
+                    className="w-full py-2.5 bg-[#15803d] hover:bg-emerald-800 disabled:bg-gray-400 text-white font-bold rounded-xl shadow-sm transition flex items-center justify-center space-x-1.5 cursor-pointer"
+                  >
+                    {savingOt ? (
+                      <>
+                        <Loader2 size={16} className="animate-spin" />
+                        <span>กำลังบันทึก...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Plus size={16} />
+                        <span>บันทึกค่า OT</span>
+                      </>
+                    )}
+                  </button>
+                </form>
+              ) : (
+                <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 text-xs text-emerald-800 font-medium">
+                  งวดนี้ยืนยันโอนเงินเรียบร้อยแล้ว แสดงข้อมูล OT ย้อนหลังเท่านั้น
+                </div>
+              )}
+
+              {/* รายการ OT ในรอบนี้ */}
+              <div className="space-y-2">
+                <p className="font-bold text-gray-700 text-xs">
+                  รายการ OT ในรอบนี้ ({(otModalEmp.otEntries || []).length} รายการ)
+                </p>
+
+                {(otModalEmp.otEntries || []).length === 0 ? (
+                  <div className="bg-gray-50 border border-dashed border-gray-200 rounded-2xl py-6 text-center text-xs text-gray-400">
+                    ยังไม่มีรายการ OT ในรอบนี้
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {(otModalEmp.otEntries || []).map((entry) => {
+                      const isNew = entry.id === lastAddedOtId;
+                      return (
+                        <div
+                          key={entry.id}
+                          className={`rounded-2xl p-3 flex items-center justify-between gap-2 border transition ${
+                            isNew
+                              ? 'bg-emerald-50 border-emerald-400 ring-1 ring-emerald-300'
+                              : 'bg-white border-gray-200'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center space-x-1.5">
+                              <p className="font-bold text-gray-800 text-xs sm:text-sm">
+                                {formatThaiDate(entry.ot_date)}
+                              </p>
+                              {isNew && (
+                                <span className="px-1.5 py-0.5 text-[9px] font-bold bg-[#15803d] text-white rounded-full">
+                                  เพิ่งเพิ่ม
+                                </span>
+                              )}
+                            </div>
+                            {entry.note && (
+                              <p className="text-[11px] text-gray-500 truncate">{entry.note}</p>
+                            )}
+                          </div>
+                          <div className="flex items-center space-x-2 shrink-0">
+                            <span className="font-mono font-black text-[#15803d] text-sm">
+                              +฿{Number(entry.amount || 0).toFixed(2)}
+                            </span>
+                            {!otModalIsPaid && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteOtEntry(entry)}
+                                disabled={deletingOtId === entry.id}
+                                title="ลบรายการนี้"
+                                className="w-8 h-8 bg-red-50 hover:bg-red-100 text-red-600 rounded-xl flex items-center justify-center transition cursor-pointer disabled:opacity-50"
+                              >
+                                {deletingOtId === entry.id ? (
+                                  <Loader2 size={14} className="animate-spin" />
+                                ) : (
+                                  <Trash2 size={14} />
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="p-4 bg-gray-50 border-t shrink-0">
+              <button
+                type="button"
+                onClick={handleCloseOtModal}
+                className="w-full py-2.5 bg-gray-200 hover:bg-gray-300 text-gray-700 font-bold rounded-2xl text-xs sm:text-sm transition cursor-pointer"
+              >
+                ปิดหน้าต่าง
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* BOTTOM NAVIGATION BAR */}
       <div className="fixed bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-md bg-white/95 backdrop-blur-md rounded-[28px] shadow-xl border border-gray-100 p-1.5 flex justify-around items-center z-30">

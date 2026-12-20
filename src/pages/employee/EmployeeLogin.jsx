@@ -253,7 +253,7 @@ export default function EmployeeLogin({ onLoginSuccess, onSwitchToAdmin }) {
                   {rememberMe && <Check size={14} strokeWidth={3} />}
                 </button>
                 <span className="text-xs sm:text-sm font-semibold text-gray-700 group-hover:text-emerald-900">
-                  จดจำเบอร์โทร & เข้าสู่ระบบอัตโนมัติ
+                  จดจำเบอร์โทร
                 </span>
               </label>
             </div>

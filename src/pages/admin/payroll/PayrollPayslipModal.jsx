@@ -1,8 +1,10 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X, Clock, TrendingUp, TrendingDown, CreditCard,
-  Download, Image as ImageIcon, Trash2, Upload, CheckCircle2, Eye
+  Download, Image as ImageIcon, Trash2, Upload, CheckCircle2, Eye, Plus,
+  ChevronDown, ChevronUp
 } from 'lucide-react';
+import { formatThaiDate } from './payrollHelpers';
 
 export default function PayrollPayslipModal({
   isOpen,
@@ -17,8 +19,17 @@ export default function PayrollPayslipModal({
   onDownloadQR,
   onConfirmPayment,
   onPreviewPayslipImage,
+  onOpenOtModal,
   isSaving
 }) {
+  const [showOtDetails, setShowOtDetails] = useState(true);
+
+  useEffect(() => {
+    if (isOpen && selectedEmp) {
+      setShowOtDetails((selectedEmp.otEntries || []).length <= 3);
+    }
+  }, [isOpen, selectedEmp?.id]);
+
   if (!isOpen || !selectedEmp) return null;
 
   const formatShortDate = (d) =>
@@ -27,6 +38,8 @@ export default function PayrollPayslipModal({
   const isPartTime = selectedEmp.employment_type === 'part_time';
 
   const grossVal = paidData ? paidData.grossAmount : selectedEmp.grossSalary || 0;
+  const otVal = paidData ? paidData.otAmount || 0 : selectedEmp.otAmount || 0;
+  const otEntries = selectedEmp.otEntries || [];
   const lateVal = paidData ? paidData.latePenalty : selectedEmp.latePenalty || 0;
   const advanceVal = paidData ? paidData.advanceDeduction : selectedEmp.advanceDeduction || 0;
   const netVal = paidData ? paidData.finalNet : selectedEmp.netSalary || 0;
@@ -111,10 +124,23 @@ export default function PayrollPayslipModal({
           {/* 3. รายการเงินได้ (+) & รายการเงินหักอัตโนมัติ (-) */}
           <div className="p-3.5 sm:p-4 bg-white border border-gray-100 rounded-2xl space-y-3 text-left">
             <div className="space-y-2">
-              <div className="flex items-center space-x-1 text-emerald-700 font-bold text-xs sm:text-sm border-b pb-1">
-                <TrendingUp size={15} className="shrink-0" />
-                <span>รายการเงินได้ (+)</span>
+              <div className="flex items-center justify-between gap-2 border-b pb-1">
+                <div className="flex items-center space-x-1 text-emerald-700 font-bold text-xs sm:text-sm">
+                  <TrendingUp size={15} className="shrink-0" />
+                  <span>รายการเงินได้ (+)</span>
+                </div>
+                {!paidData && onOpenOtModal && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenOtModal(selectedEmp)}
+                    className="px-2 py-0.5 bg-teal-50 hover:bg-teal-100 text-teal-700 border border-teal-200 rounded-lg text-[11px] font-bold flex items-center space-x-1 transition cursor-pointer"
+                  >
+                    <Plus size={12} />
+                    <span>จัดการ OT</span>
+                  </button>
+                )}
               </div>
+
               <div className="flex justify-between items-center gap-2 text-gray-600 pl-2">
                 <span>
                   {isPartTime
@@ -123,6 +149,55 @@ export default function PayrollPayslipModal({
                 </span>
                 <span className="font-bold text-gray-800 font-mono shrink-0">฿{Number(grossVal).toFixed(2)}</span>
               </div>
+
+              <div className="flex justify-between items-center gap-2 text-gray-600 pl-2">
+                <div className="flex items-center flex-wrap gap-1.5 min-w-0">
+                  <span>ค่าล่วงเวลา (OT)</span>
+                  {otEntries.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowOtDetails((prev) => !prev)}
+                      className="inline-flex items-center space-x-0.5 text-[10px] text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 px-1.5 py-0.5 rounded-md font-bold transition cursor-pointer"
+                    >
+                      <span>{showOtDetails ? `ซ่อน (${otEntries.length})` : `ดู (${otEntries.length} รายการ)`}</span>
+                      {showOtDetails ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                    </button>
+                  )}
+                </div>
+                <span
+                  className={`font-bold font-mono shrink-0 ${
+                    otVal > 0 ? 'text-[#15803d]' : 'text-gray-400'
+                  }`}
+                >
+                  {otVal > 0 ? `+฿${Number(otVal).toFixed(2)}` : '฿0.00'}
+                </span>
+              </div>
+
+              {otEntries.length > 0 && showOtDetails && (
+                <>
+                  <div className="ml-2 mt-1 bg-teal-50/70 border border-teal-100 rounded-xl p-2.5 pr-2 space-y-1.5 max-h-36 overflow-y-auto">
+                    {otEntries.map((item) => (
+                      <div
+                        key={item.id}
+                        className="flex justify-between items-center gap-2 text-[11px] text-teal-900"
+                      >
+                        <span className="truncate">
+                          • {formatThaiDate(item.ot_date)}
+                          {item.note ? ` (${item.note})` : ''}
+                        </span>
+                        <span className="font-mono font-bold text-[#15803d] shrink-0">
+                          +฿{Number(item.amount || 0).toFixed(2)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  {otEntries.length > 4 && (
+                    <p className="ml-2 text-[10px] text-teal-600/80 text-right">
+                      เลื่อนในกรอบเพื่อดูครบทั้ง {otEntries.length} รายการ
+                    </p>
+                  )}
+                </>
+              )}
             </div>
 
             <div className="space-y-2 pt-2 border-t border-gray-100">
