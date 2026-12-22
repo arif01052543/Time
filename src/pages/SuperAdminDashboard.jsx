@@ -739,7 +739,7 @@ export default function SuperAdminDashboard({ onBack }) {
                       <Sparkles size={18} />
                     </div>
                     <div className="min-w-0">
-                      <p className="font-extrabold text-xs sm:text-sm">ทดลองใช้ (Trial)</p>
+                      <p className="font-extrabold text-xs sm:text-sm">ทดลองใช้</p>
                       <p className="text-[11px] opacity-80 truncate">ตั้งค่าเริ่มต้น 7 วัน</p>
                     </div>
                   </button>
@@ -761,7 +761,7 @@ export default function SuperAdminDashboard({ onBack }) {
                       <Crown size={18} />
                     </div>
                     <div className="min-w-0">
-                      <p className="font-extrabold text-xs sm:text-sm">ใช้งานจริง (Paid)</p>
+                      <p className="font-extrabold text-xs sm:text-sm">ใช้งานจริง</p>
                       <p className="text-[11px] opacity-80 truncate">ลูกค้าชำระเงินแล้ว</p>
                     </div>
                   </button>
