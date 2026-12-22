@@ -17,23 +17,47 @@ const toUtcDayNum = (dateStr) => {
   return Math.floor(Date.UTC(y, m - 1, d) / 86400000);
 };
 
-// ฟังก์ชันคำนวณนาทีมาสาย (รองรับทั้งกะรายวันจากตารางกะ และเวลากะคงที่)
+// ฟังก์ชันคำนวณนาทีมาสาย (รองรับทั้งกะรายวัน กะคงที่ และกะข้ามเที่ยงคืน)
 export const calculateLateMinutes = (entryTimeStr, shiftStartStr) => {
-  if (!entryTimeStr || !shiftStartStr) return 0;
+  if (!entryTimeStr || typeof shiftStartStr !== 'string' || !shiftStartStr.includes(':')) {
+    return 0;
+  }
+
   const entryDate = new Date(entryTimeStr);
   if (isNaN(entryDate.getTime())) return 0;
 
   const [shiftHour, shiftMinute] = shiftStartStr.split(':').map(Number);
+  if (
+    Number.isNaN(shiftHour) ||
+    Number.isNaN(shiftMinute) ||
+    shiftHour < 0 || shiftHour > 23 ||
+    shiftMinute < 0 || shiftMinute > 59
+  ) {
+    return 0;
+  }
+
   const shiftDate = new Date(entryDate);
   shiftDate.setHours(shiftHour, shiftMinute, 0, 0);
 
-  const diffMs = entryDate - shiftDate;
-  const diffMinutes = Math.floor(diffMs / (1000 * 60));
+  let diffMinutes = Math.floor((entryDate - shiftDate) / (1000 * 60));
+
+  // รองรับกะข้ามเที่ยงคืน (หน้าต่าง ±12 ชม.)
+  // เช่น กะ 00:00 แต่เข้า 23:55 -> -5 (ไม่สาย), กะ 23:00 แต่เข้า 00:10 -> +70 (สาย 70 นาที)
+  if (diffMinutes > 720) {
+    diffMinutes -= 1440;
+  } else if (diffMinutes < -720) {
+    diffMinutes += 1440;
+  }
+
   return diffMinutes > 0 ? diffMinutes : 0;
 };
 
 // คำนวณชั่วโมงทำงานจริงจากเวลาเข้า - เวลาออก (รองรับกะข้ามเที่ยงคืน)
 export const calculateEntryHours = (entry) => {
+  if (!entry) {
+    return { hours: 0, isIncomplete: true };
+  }
+
   const inVal = entry.clock_in || entry.check_in || entry.in_time || entry.created_at;
   const outVal = entry.clock_out || entry.check_out || entry.out_time || entry.end_time;
 
@@ -42,18 +66,25 @@ export const calculateEntryHours = (entry) => {
   }
 
   const inDate = new Date(inVal);
+  if (isNaN(inDate.getTime())) {
+    return { hours: 0, isIncomplete: true };
+  }
+
   let outDate = new Date(outVal);
 
   if (isNaN(outDate.getTime()) && typeof outVal === 'string' && outVal.includes(':')) {
     const [h, m, s = 0] = outVal.split(':').map(Number);
     outDate = new Date(inDate);
     outDate.setHours(h, m, s, 0);
-    if (outDate < inDate) {
+
+    const inSecRemoved = new Date(inDate);
+    inSecRemoved.setSeconds(0, 0);
+    if (outDate < inSecRemoved) {
       outDate.setDate(outDate.getDate() + 1);
     }
   }
 
-  if (isNaN(inDate.getTime()) || isNaN(outDate.getTime())) {
+  if (isNaN(outDate.getTime())) {
     return { hours: 0, isIncomplete: true };
   }
 
@@ -425,12 +456,12 @@ export const generateEmployeePayslipDataUrl = ({
   const ctx = canvas.getContext('2d');
 
   const isPartTime = emp.employment_type === 'part_time';
-  const grossVal = paidData ? paidData.grossAmount : emp.grossSalary || 0;
-  const otVal = paidData ? paidData.otAmount || 0 : emp.otAmount || 0;
+  const grossVal = paidData ? (paidData.grossAmount ?? 0) : (emp.grossSalary || 0);
+  const otVal = paidData ? (paidData.otAmount ?? 0) : (emp.otAmount || 0);
   const otCount = emp.otEntries?.length || 0;
-  const lateVal = paidData ? paidData.latePenalty : emp.latePenalty || 0;
-  const advanceVal = paidData ? paidData.advanceDeduction : emp.advanceDeduction || 0;
-  const netVal = paidData ? paidData.finalNet : emp.netSalary || 0;
+  const lateVal = paidData ? (paidData.latePenalty ?? 0) : (emp.latePenalty || 0);
+  const advanceVal = paidData ? (paidData.advanceDeduction ?? 0) : (emp.advanceDeduction || 0);
+  const netVal = paidData ? (paidData.finalNet ?? 0) : (emp.netSalary || 0);
   const isPaid = Boolean(paidData);
   const isCash = isPaid && paidData.paymentMethod === 'cash';
   const isCoveredByOther = !isPaid && overlapInfo?.status === 'covered';
