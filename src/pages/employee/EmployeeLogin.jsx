@@ -1,70 +1,105 @@
 import React, { useState, useEffect } from 'react';
 import { Clock, Store, UserPlus, LogIn, AlertCircle, Phone, UserCheck, Check } from 'lucide-react';
-import { supabase, setActiveShopId } from '../../services/supabaseClient';
+import {
+  supabase,
+  setActiveShopId,
+  setSessionToken,
+  getSessionToken,
+  clearSessionToken
+} from '../../services/supabaseClient';
 import EmployeeRegister from './EmployeeRegister';
 
 const STORAGE_EMP_PHONE_KEY = 'last_emp_phone';
-const STORAGE_EMP_AUTO_LOGIN_KEY = 'timetrack_emp_auto_login';
+const STORAGE_LEGACY_EMP_AUTO_LOGIN_KEY = 'timetrack_emp_auto_login';
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const safeGetStorage = (key) => {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(key) || '' : '';
+  } catch {
+    return '';
+  }
+};
+
+const safeSetStorage = (key, value) => {
+  try {
+    if (typeof window !== 'undefined') window.localStorage.setItem(key, value);
+  } catch {}
+};
+
+const safeRemoveStorage = (key) => {
+  try {
+    if (typeof window !== 'undefined') window.localStorage.removeItem(key);
+  } catch {}
+};
+
+const getShopIdFromUrl = () => {
+  try {
+    const raw = (new URLSearchParams(window.location.search).get('shop') || '').trim();
+    return UUID_REGEX.test(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+};
 
 export default function EmployeeLogin({ onLoginSuccess, onSwitchToAdmin }) {
-  const [phone, setPhone] = useState(() => localStorage.getItem(STORAGE_EMP_PHONE_KEY) || '');
+  const [phone, setPhone] = useState(() => safeGetStorage(STORAGE_EMP_PHONE_KEY));
   const [rememberMe, setRememberMe] = useState(true);
   const [loading, setLoading] = useState(false);
   const [autoChecking, setAutoChecking] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
   const [showRegister, setShowRegister] = useState(false);
 
-  const urlParams = new URLSearchParams(window.location.search);
-  const shopIdFromUrl = urlParams.get('shop');
+  const validShopIdFromUrl = getShopIdFromUrl();
 
   useEffect(() => {
+    let isCancelled = false;
     setActiveShopId('');
 
     const initRememberedEmployee = async () => {
       try {
-        const autoLoginUserId = localStorage.getItem(STORAGE_EMP_AUTO_LOGIN_KEY);
-        if (!autoLoginUserId) {
-          setAutoChecking(false);
-          return;
-        }
+        // ล้าง key auto-login แบบเก่าที่ใช้ UUID ล้วนทิ้ง
+        safeRemoveStorage(STORAGE_LEGACY_EMP_AUTO_LOGIN_KEY);
 
-        let query = supabase
-          .from('users')
-          .select('*')
-          .eq('id', autoLoginUserId)
-          .eq('role', 'employee');
+        const token = getSessionToken('employee');
+        if (!token) return;
 
-        if (shopIdFromUrl) {
-          query = query.eq('shop_id', shopIdFromUrl);
-        }
+        const { data, error } = await supabase.rpc('resume_session', {
+          p_session_token: token,
+          p_expected_type: 'employee',
+          p_shop_id: validShopIdFromUrl
+        });
 
-        const { data: userData, error } = await query.maybeSingle();
+        if (isCancelled) return;
 
-        if (!error && userData && userData.status === 'approved') {
-          if (userData.shop_id) {
-            setActiveShopId(userData.shop_id);
+        if (!error && data?.ok && data?.user) {
+          if (data.user.shop_id) {
+            setActiveShopId(data.user.shop_id);
           }
-          onLoginSuccess(userData);
+          onLoginSuccess(data.user);
           return;
-        } else {
-          // หากบัญชีพ้นสภาพ/ถูกระงับ หรือเปิดลิงก์ร้านอื่น ให้ล้างค่า Auto-login ออก
-          localStorage.removeItem(STORAGE_EMP_AUTO_LOGIN_KEY);
         }
+
+        clearSessionToken('employee');
       } catch (err) {
         console.warn('Employee auto-login check skipped:', err);
-        localStorage.removeItem(STORAGE_EMP_AUTO_LOGIN_KEY);
+        clearSessionToken('employee');
       } finally {
-        setAutoChecking(false);
+        if (!isCancelled) setAutoChecking(false);
       }
     };
 
     initRememberedEmployee();
+    return () => {
+      isCancelled = true;
+    };
   }, []);
 
   const handleLogin = async (e) => {
     e.preventDefault();
-    const cleanPhone = phone.replace(/\D/g, '');
+    if (loading) return;
 
+    const cleanPhone = phone.replace(/\D/g, '');
     if (cleanPhone.length < 9 || cleanPhone.length > 10) {
       setErrorMsg('กรุณากรอกเบอร์โทรศัพท์ให้ถูกต้อง (9-10 หลัก)');
       return;
@@ -75,71 +110,38 @@ export default function EmployeeLogin({ onLoginSuccess, onSwitchToAdmin }) {
     setActiveShopId('');
 
     try {
-      const formattedDash =
-        cleanPhone.length === 10
-          ? `${cleanPhone.slice(0, 3)}-${cleanPhone.slice(3, 6)}-${cleanPhone.slice(6)}`
-          : cleanPhone;
-
-      let query = supabase
-        .from('users')
-        .select('*')
-        .eq('role', 'employee')
-        .in('pin_code', [cleanPhone, formattedDash]);
-
-      if (shopIdFromUrl) {
-        query = query.eq('shop_id', shopIdFromUrl);
-      }
-
-      const { data: usersList, error } = await query;
+      const { data, error } = await supabase.rpc('login_employee', {
+        p_phone: cleanPhone,
+        p_shop_id: validShopIdFromUrl,
+        p_remember: rememberMe
+      });
 
       if (error) {
         console.error('Login error:', error);
-        setErrorMsg('เกิดข้อผิดพลาดในการตรวจสอบข้อมูล: ' + error.message);
+        setErrorMsg('ไม่สามารถเชื่อมต่อระบบได้ กรุณาลองใหม่อีกครั้ง');
         return;
       }
 
-      if (!usersList || usersList.length === 0) {
-        setErrorMsg('ไม่พบเบอร์โทรศัพท์นี้ในระบบ กรุณาตรวจสอบเบอร์โทรหรือลงทะเบียนใหม่');
+      if (!data?.ok || !data?.user || !data?.session_token) {
+        setErrorMsg(data?.error || 'ไม่พบเบอร์โทรศัพท์นี้ในระบบ กรุณาตรวจสอบเบอร์โทรหรือลงทะเบียนใหม่');
         return;
       }
 
-      const userData = usersList.find((u) => u.status === 'approved') || usersList[0];
+      setSessionToken('employee', data.session_token, rememberMe);
+      safeRemoveStorage(STORAGE_LEGACY_EMP_AUTO_LOGIN_KEY);
 
-      if (userData.status === 'pending') {
-        setErrorMsg('บัญชีของคุณอยู่ระหว่างรอแอดมินอนุมัติเข้าใช้งาน');
-        return;
-      }
-
-      if (userData.status === 'rejected') {
-        setErrorMsg('คำขอลงทะเบียนของคุณไม่ได้รับการอนุมัติ');
-        return;
-      }
-
-      if (userData.status === 'inactive') {
-        setErrorMsg('บัญชีของคุณถูกระงับการใช้งาน (พ้นสภาพพนักงาน) กรุณาติดต่อเจ้าของร้าน');
-        return;
-      }
-
-      if (userData.status !== 'approved') {
-        setErrorMsg('บัญชีของคุณยังไม่พร้อมใช้งาน กรุณาติดต่อเจ้าของร้าน');
-        return;
-      }
-
-      // บันทึกหรือล้างค่าจดจำการเข้าสู่ระบบ
       if (rememberMe) {
-        localStorage.setItem(STORAGE_EMP_PHONE_KEY, cleanPhone);
-        localStorage.setItem(STORAGE_EMP_AUTO_LOGIN_KEY, String(userData.id));
+        safeSetStorage(STORAGE_EMP_PHONE_KEY, cleanPhone);
       } else {
-        localStorage.removeItem(STORAGE_EMP_PHONE_KEY);
-        localStorage.removeItem(STORAGE_EMP_AUTO_LOGIN_KEY);
+        safeRemoveStorage(STORAGE_EMP_PHONE_KEY);
       }
 
-      if (userData.shop_id) {
-        setActiveShopId(userData.shop_id);
+      if (data.user.shop_id) {
+        setActiveShopId(data.user.shop_id);
       }
 
-      onLoginSuccess(userData);
-    } catch (err) {
+      onLoginSuccess(data.user);
+    } catch {
       setErrorMsg('เกิดข้อผิดพลาดในการเชื่อมต่อระบบ กรุณาลองใหม่อีกครั้ง');
     } finally {
       setLoading(false);
@@ -149,6 +151,7 @@ export default function EmployeeLogin({ onLoginSuccess, onSwitchToAdmin }) {
   if (showRegister) {
     return (
       <EmployeeRegister
+        initialShopId={validShopIdFromUrl || undefined}
         onBack={() => setShowRegister(false)}
         onRegisterSuccess={() => setShowRegister(false)}
       />
@@ -169,11 +172,8 @@ export default function EmployeeLogin({ onLoginSuccess, onSwitchToAdmin }) {
 
   return (
     <div className="min-h-screen w-full bg-emerald-50/40 flex flex-col justify-between overflow-x-hidden">
-      
       {/* Header สีเขียวสดใสสำหรับพนักงานลงเวลา */}
       <div className="bg-[#15803d] pt-4 pb-12 sm:pt-6 sm:pb-14 px-4 sm:px-8 text-center text-white rounded-b-3xl sm:rounded-b-4xl shadow-md w-full shrink-0 flex flex-col items-center">
-        
-        {/* แถบด้านบน: ปุ่มสลับไปหน้าเจ้าของร้าน */}
         <div className="w-full max-w-5xl flex justify-between items-center gap-2 mb-4">
           <span className="text-[11px] sm:text-xs font-mono uppercase tracking-widest text-emerald-200">
             TIME TRACK • STAFF
@@ -193,7 +193,7 @@ export default function EmployeeLogin({ onLoginSuccess, onSwitchToAdmin }) {
         </div>
 
         <h1 className="text-2xl sm:text-3xl font-black tracking-wide">ลงเวลาเข้า-ออกงาน</h1>
-        
+
         <div className="inline-flex items-center space-x-1.5 mt-3.5 px-4 py-1.5 bg-white/20 rounded-full text-xs font-bold backdrop-blur-sm">
           <UserCheck size={15} className="shrink-0" />
           <span>สำหรับพนักงาน</span>
@@ -203,7 +203,6 @@ export default function EmployeeLogin({ onLoginSuccess, onSwitchToAdmin }) {
       {/* ฟอร์มเข้าสู่ระบบจัดกึ่งกลางหน้าจอ */}
       <div className="flex-1 max-w-md mx-auto w-full px-4 sm:px-0 py-6 sm:py-10 flex flex-col justify-center">
         <div className="bg-white p-6 sm:p-8 rounded-3xl shadow-md border border-emerald-100 space-y-6 w-full box-border -mt-6 sm:-mt-8 relative z-10">
-          
           <div className="text-center space-y-1">
             <h2 className="font-extrabold text-gray-800 text-xl sm:text-2xl">เข้าสู่ระบบพนักงาน</h2>
             <p className="text-xs sm:text-sm text-gray-400">
@@ -227,16 +226,15 @@ export default function EmployeeLogin({ onLoginSuccess, onSwitchToAdmin }) {
                 type="tel"
                 inputMode="numeric"
                 autoComplete="tel"
-                maxLength={10}
+                maxLength={14}
                 value={phone}
-                onChange={(e) => setPhone(e.target.value.replace(/\D/g, ''))}
+                onChange={(e) => setPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
                 placeholder="08X-XXX-XXXX"
                 className="w-full text-center tracking-wider text-lg sm:text-2xl py-3.5 sm:py-4 pl-11 pr-4 bg-emerald-50/40 border border-emerald-200 rounded-2xl focus:outline-none focus:border-[#15803d] focus:bg-white transition font-mono font-bold text-gray-800 box-border"
                 required
               />
             </div>
 
-            {/* ตัวเลือกจดจำการเข้าสู่ระบบ */}
             <div className="flex items-center justify-start pt-0.5">
               <label className="inline-flex items-center space-x-2.5 cursor-pointer select-none group">
                 <button
@@ -268,7 +266,6 @@ export default function EmployeeLogin({ onLoginSuccess, onSwitchToAdmin }) {
             </button>
           </form>
 
-          {/* ปุ่มสมัครพนักงานใหม่ */}
           <div className="pt-1">
             <div className="relative flex py-2 items-center">
               <div className="flex-grow border-t border-gray-100" />
@@ -285,15 +282,12 @@ export default function EmployeeLogin({ onLoginSuccess, onSwitchToAdmin }) {
               <span>ลงทะเบียนพนักงานใหม่ที่นี่</span>
             </button>
           </div>
-
         </div>
       </div>
 
-      {/* Footer เว้นระยะด้านล่าง */}
       <div className="py-4 text-center text-xs text-gray-400">
         TIME TRACK © Employee Check-in
       </div>
-
     </div>
   );
 }

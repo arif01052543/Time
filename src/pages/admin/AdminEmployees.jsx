@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { supabase, setActiveShopId } from '../../services/supabaseClient';
-import { 
-  ArrowLeft, UserPlus, Briefcase, Clock, 
+import {
+  ArrowLeft, UserPlus, Briefcase, Clock,
   Edit3, Trash2, X, Save, CreditCard,
   UserCheck, UserX, Image, Link2, Check,
   Home, Users, Calculator, Settings, CalendarClock,
@@ -10,6 +10,21 @@ import {
 
 // แคชข้อมูลรายชื่อพนักงานชั่วคราวตามรหัสร้าน เพื่อให้สลับแท็บกลับมาแสดงผลทันที
 const employeesCache = {};
+
+const THAI_WEEKDAYS = ['จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์', 'อาทิตย์'];
+
+// users.off_day เก็บแบบไม่มีคำว่า "วัน" นำหน้า (เช่น "อังคาร" หรือ "ไม่มีวันหยุด")
+const normalizeOffDayShort = (val) => {
+  if (!val || val === 'ไม่มีวันหยุด' || val === 'ตามตารางกะ') return 'ไม่มีวันหยุด';
+  const clean = String(val).trim().replace(/^วัน/, '');
+  return THAI_WEEKDAYS.includes(clean) ? clean : 'ไม่มีวันหยุด';
+};
+
+// ตัดเวลาให้อยู่ในรูปแบบ HH:mm (รองรับกรณีฐานข้อมูลส่ง HH:mm:ss)
+const normalizeTimeHHmm = (val, fallback) => {
+  if (typeof val !== 'string' || !val.includes(':')) return fallback;
+  return val.trim().slice(0, 5);
+};
 
 // ช่วยยิงคำสั่ง Supabase ซ้ำอัตโนมัติกรณีสัญญาณเน็ตบนมือถือ/iOS สะดุดชั่วขณะ (TypeError: Load failed)
 const runWithRetry = async (fn, retries = 2, delayMs = 600) => {
@@ -73,7 +88,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
   const [filterType, setFilterType] = useState('full_time'); // 'full_time' | 'part_time' | 'pending' | 'inactive'
   const [loading, setLoading] = useState(true);
   const [copiedLink, setCopiedLink] = useState(false);
-  
+
   const [showModal, setShowModal] = useState(false);
   const [editingEmp, setEditingEmp] = useState(null);
   const [isSaving, setIsSaving] = useState(false);
@@ -85,11 +100,16 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
   const [confirmAction, setConfirmAction] = useState(null);
   const [isProcessingAction, setIsProcessingAction] = useState(false);
 
+  // Refs กัน Race Condition เวลาสลับสาขา/สลับคนแก้ไข และกันเขียนทับรูปเดิมเป็น null
+  const fetchReqIdRef = useRef(0);
+  const editingEmpIdRef = useRef(null);
+  const dirtyImagesRef = useRef({ avatar: false, qr: false });
+
   const showToast = (message, type = 'success') => {
     setToast({ show: true, message, type });
     setTimeout(() => setToast({ show: false, message: '', type: 'success' }), 3500);
   };
-  
+
   const emptyForm = {
     name: '',
     pin_code: '',
@@ -112,7 +132,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
       setActiveShopId(selectedBranch.id);
     }
     fetchEmployees();
-  }, [selectedBranch]);
+  }, [selectedBranch?.id]);
 
   const fetchEmployees = async (forceRefresh = false) => {
     if (!selectedBranch?.id) {
@@ -121,7 +141,10 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
       return;
     }
 
+    const reqId = ++fetchReqIdRef.current;
     const shopId = selectedBranch.id;
+    setActiveShopId(shopId);
+
     if (!forceRefresh && employeesCache[shopId]) {
       setEmployees(employeesCache[shopId]);
       setLoading(false);
@@ -140,6 +163,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
           .order('created_at', { ascending: false })
       );
 
+      if (reqId !== fetchReqIdRef.current) return;
       if (error) throw error;
 
       // เก็บ avatar_url เดิมจาก Cache ไว้ก่อน (ถ้ามี) รูปจะได้ไม่กะพริบ
@@ -161,6 +185,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
         .eq('shop_id', shopId)
         .not('avatar_url', 'is', null)
         .then(({ data: avatarRows }) => {
+          if (reqId !== fetchReqIdRef.current) return;
           if (!avatarRows || avatarRows.length === 0) return;
           const avatarMap = new Map(avatarRows.map((r) => [r.id, r.avatar_url]));
           setEmployees((prev) => {
@@ -174,44 +199,60 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
         .catch(() => {});
     } catch (err) {
       console.error('Error fetching employees:', err);
-      showToast(formatFriendlyError(err), 'error');
-      setLoading(false);
+      if (reqId === fetchReqIdRef.current) {
+        showToast(formatFriendlyError(err), 'error');
+        setLoading(false);
+      }
     }
   };
 
-  const handleCopyInviteLink = () => {
+  const handleCopyInviteLink = async () => {
     if (!selectedBranch?.id) return;
     const inviteUrl = `${window.location.origin}/?shop=${selectedBranch.id}`;
-    navigator.clipboard.writeText(inviteUrl);
-    setCopiedLink(true);
-    setTimeout(() => setCopiedLink(false), 3000);
+    try {
+      await navigator.clipboard.writeText(inviteUrl);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 3000);
+    } catch {
+      showToast('ไม่สามารถคัดลอกลิงก์อัตโนมัติได้ กรุณาคัดลอกด้วยตนเอง', 'error');
+    }
+  };
+
+  const handleCloseModal = () => {
+    editingEmpIdRef.current = null;
+    dirtyImagesRef.current = { avatar: false, qr: false };
+    setShowModal(false);
   };
 
   const handleOpenAddModal = () => {
+    editingEmpIdRef.current = null;
+    dirtyImagesRef.current = { avatar: false, qr: false };
     setEditingEmp(null);
     setFormData(emptyForm);
     setShowModal(true);
   };
 
   const handleOpenEditModal = async (emp) => {
+    editingEmpIdRef.current = emp.id;
+    dirtyImagesRef.current = { avatar: false, qr: false };
     setEditingEmp(emp);
     setFormData({
       name: emp.name || '',
       pin_code: emp.pin_code || '',
       position: emp.position || 'พนักงานเสิร์ฟ',
       employment_type: emp.employment_type === 'part_time' ? 'part_time' : 'full_time',
-      salary_rate: emp.salary_rate || '',
+      salary_rate: emp.salary_rate ?? '',
       late_penalty_rate: emp.late_penalty_rate ?? '0',
       bank_name: emp.bank_name || 'กสิกรไทย',
       bank_account_no: emp.bank_account_no || '',
       bank_account_name: emp.bank_account_name || '',
       qr_code_url: emp.qr_code_url || '',
       avatar_url: emp.avatar_url || '',
-      status: emp.status === 'inactive' ? 'inactive' : 'approved'
+      status: emp.status || 'approved'
     });
     setShowModal(true);
 
-    // ดึง qr_code_url และ avatar_url เดิม (เผื่อกดแก้ไขก่อนรูปเบื้องหลังโหลดเสร็จ) ป้องกันการเขียนทับเป็น null
+    // ดึงรูป avatar_url และ qr_code_url เดิมมาแสดงตัวอย่าง (กันการสลับแก้ไขหลายคนแล้วข้อมูลทับกัน)
     if ((!emp.qr_code_url || !emp.avatar_url) && emp.id) {
       try {
         const { data } = await supabase
@@ -220,11 +261,15 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
           .eq('id', emp.id)
           .single();
 
-        if (data) {
+        if (data && editingEmpIdRef.current === emp.id) {
           setFormData((prev) => ({
             ...prev,
-            qr_code_url: prev.qr_code_url || data.qr_code_url || '',
-            avatar_url: prev.avatar_url || data.avatar_url || ''
+            qr_code_url: dirtyImagesRef.current.qr
+              ? prev.qr_code_url
+              : (prev.qr_code_url || data.qr_code_url || ''),
+            avatar_url: dirtyImagesRef.current.avatar
+              ? prev.avatar_url
+              : (prev.avatar_url || data.avatar_url || '')
           }));
         }
       } catch (err) {
@@ -236,15 +281,26 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
   const handleFileUpload = async (e, fieldName) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const targetEmpId = editingEmpIdRef.current;
+
+    const markDirty = () => {
+      if (fieldName === 'avatar_url') dirtyImagesRef.current.avatar = true;
+      if (fieldName === 'qr_code_url') dirtyImagesRef.current.qr = true;
+    };
+
     try {
       // รูปโปรไฟล์ใช้แค่ 200px ก็คมชัดแล้ว (ลดขนาดไฟล์ Base64 ลงมหาศาล)
       const maxWidth = fieldName === 'avatar_url' ? 200 : 480;
       const quality = fieldName === 'avatar_url' ? 0.7 : 0.8;
       const compressedDataUrl = await compressImageFile(file, maxWidth, quality);
+      if (editingEmpIdRef.current !== targetEmpId) return;
+      markDirty();
       setFormData((prev) => ({ ...prev, [fieldName]: compressedDataUrl }));
     } catch {
       const reader = new FileReader();
       reader.onloadend = () => {
+        if (editingEmpIdRef.current !== targetEmpId) return;
+        markDirty();
         setFormData((prev) => ({ ...prev, [fieldName]: reader.result }));
       };
       reader.readAsDataURL(file);
@@ -290,6 +346,48 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
         return;
       }
 
+      // ถ้าเป็นการเพิ่มใหม่ หรืออนุมัติพนักงาน pending ให้ดึงค่าตั้งต้นล่าสุดจากตาราง shops เสมอ
+      const isNewOrPending = !editingEmp || editingEmp?.status === 'pending';
+      let defaultShiftFields = {};
+
+      if (isNewOrPending) {
+        let shopDefaults = {
+          default_flexible_shift: selectedBranch?.default_flexible_shift === true,
+          default_work_start: normalizeTimeHHmm(selectedBranch?.default_work_start, '16:00'),
+          default_work_end: normalizeTimeHHmm(selectedBranch?.default_work_end, '00:00'),
+          default_off_day: selectedBranch?.default_off_day
+        };
+
+        try {
+          const { data: latestShop } = await runWithRetry(() =>
+            supabase
+              .from('shops')
+              .select('default_flexible_shift, default_work_start, default_work_end, default_off_day')
+              .eq('id', selectedBranch.id)
+              .maybeSingle()
+          );
+          if (latestShop) {
+            shopDefaults = {
+              default_flexible_shift: latestShop.default_flexible_shift === true,
+              default_work_start: normalizeTimeHHmm(latestShop.default_work_start, '16:00'),
+              default_work_end: normalizeTimeHHmm(latestShop.default_work_end, '00:00'),
+              default_off_day: latestShop.default_off_day
+            };
+          }
+        } catch {
+          // ใช้ค่าจาก selectedBranch เป็น fallback หากดึงตาราง shops ไม่สำเร็จ
+        }
+
+        defaultShiftFields = {
+          is_flexible_shift: shopDefaults.default_flexible_shift,
+          work_start: shopDefaults.default_work_start,
+          work_end: shopDefaults.default_work_end,
+          off_day: shopDefaults.default_flexible_shift
+            ? 'ตามตารางกะ'
+            : normalizeOffDayShort(shopDefaults.default_off_day)
+        };
+      }
+
       const payload = {
         name: formData.name.trim(),
         pin_code: cleanPhone,
@@ -300,21 +398,29 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
         bank_name: formData.bank_name,
         bank_account_no: formData.bank_account_no,
         bank_account_name: formData.bank_account_name,
-        qr_code_url: formData.qr_code_url || null,
-        avatar_url: formData.avatar_url || null,
         id_card_last4: cleanPhone.slice(-4) || '0000',
         shop_id: selectedBranch.id,
         role: 'employee',
-        status: editingEmp?.status === 'pending' ? 'approved' : (formData.status || 'approved'),
-        ...(!editingEmp
-          ? {
-              is_flexible_shift: selectedBranch?.default_flexible_shift !== false,
-              work_start: selectedBranch?.default_work_start || '16:00',
-              work_end: selectedBranch?.default_work_end || '00:00',
-              off_day: selectedBranch?.default_off_day || 'ไม่มีวันหยุด'
-            }
-          : {})
+        status: !editingEmp
+          ? 'approved'
+          : editingEmp.status === 'pending'
+          ? 'approved'
+          : (editingEmp.status || 'approved'),
+        ...defaultShiftFields
       };
+
+      // ส่งอัปเดตรูปเฉพาะตอนเพิ่มใหม่ หรือตอนที่มีการเลือกรูปใหม่จริง (กันเขียนทับรูปเดิมเป็น null)
+      if (!editingEmp) {
+        payload.qr_code_url = formData.qr_code_url || null;
+        payload.avatar_url = formData.avatar_url || null;
+      } else {
+        if (dirtyImagesRef.current.qr) {
+          payload.qr_code_url = formData.qr_code_url || null;
+        }
+        if (dirtyImagesRef.current.avatar) {
+          payload.avatar_url = formData.avatar_url || null;
+        }
+      }
 
       if (editingEmp) {
         const { error } = await runWithRetry(() =>
@@ -325,6 +431,14 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
             .eq('shop_id', selectedBranch.id)
         );
         if (error) throw error;
+
+        // อัปเดตรูปใน Cache ทันทีถ้าเปลี่ยนรูปใหม่ จะได้ไม่กะพริบรูปเก่า
+        if (dirtyImagesRef.current.avatar && employeesCache[selectedBranch.id]) {
+          employeesCache[selectedBranch.id] = employeesCache[selectedBranch.id].map((item) =>
+            item.id === editingEmp.id ? { ...item, avatar_url: payload.avatar_url || '' } : item
+          );
+        }
+
         showToast(editingEmp.status === 'pending' ? 'อนุมัติพนักงานใหม่เรียบร้อย' : 'บันทึกข้อมูลพนักงานเรียบร้อย');
       } else {
         const { error } = await runWithRetry(() =>
@@ -336,7 +450,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
         showToast('เพิ่มพนักงานใหม่เรียบร้อย');
       }
 
-      setShowModal(false);
+      handleCloseModal();
       fetchEmployees(true);
     } catch (err) {
       showToast(formatFriendlyError(err), 'error');
@@ -409,7 +523,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
   const fullTimeEmps = activeEmps.filter(e => e.employment_type === 'full_time' || e.employment_type === 'monthly' || e.employment_type === 'daily');
   const partTimeEmps = activeEmps.filter(e => e.employment_type === 'part_time');
 
-  const displayedEmps = 
+  const displayedEmps =
     filterType === 'pending' ? pendingEmps :
     filterType === 'inactive' ? inactiveEmps :
     filterType === 'full_time' ? fullTimeEmps : partTimeEmps;
@@ -798,13 +912,13 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
       {showModal && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200">
           <div className="bg-white w-full max-w-md rounded-t-[32px] sm:rounded-[32px] shadow-2xl flex flex-col max-h-[88vh] sm:max-h-[90vh] overflow-hidden text-left">
-            
+
             <div className="p-4 px-5 border-b flex justify-between items-center bg-white shrink-0">
               <h3 className="font-bold text-gray-800 text-base">
                 {editingEmp?.status === 'pending' ? 'ตรวจข้อมูล & อนุมัติพนักงานใหม่' : editingEmp ? 'แก้ไขข้อมูลพนักงาน' : 'เพิ่มพนักงานใหม่'}
               </h3>
               <button
-                onClick={() => setShowModal(false)}
+                onClick={handleCloseModal}
                 className="w-8 h-8 bg-gray-100 hover:bg-gray-200 text-gray-500 rounded-full flex items-center justify-center transition cursor-pointer"
               >
                 <X size={18} />
@@ -812,7 +926,7 @@ export default function AdminEmployees({ selectedBranch, onBack, onTabChange, on
             </div>
 
             <form id="emp-form" onSubmit={handleSave} className="p-4 sm:p-5 overflow-y-auto space-y-3.5 text-xs sm:text-sm flex-1 text-left">
-              
+
               {/* รูปโปรไฟล์ */}
               <div>
                 <label className="font-bold text-gray-700 block mb-1">รูปโปรไฟล์</label>

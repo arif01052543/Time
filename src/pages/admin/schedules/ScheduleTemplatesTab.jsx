@@ -1,7 +1,12 @@
 import React, { useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
-import { supabase } from '../../../services/supabaseClient';
+import { supabase, setActiveShopId } from '../../../services/supabaseClient';
 import { SHIFT_COLOR_PALETTE } from './scheduleHelpers';
+
+const normalizeTimeHHmm = (val, fallback) => {
+  if (typeof val !== 'string' || !val.includes(':')) return fallback;
+  return val.trim().slice(0, 5);
+};
 
 export default function ScheduleTemplatesTab({
   selectedBranch,
@@ -14,19 +19,43 @@ export default function ScheduleTemplatesTab({
     end_time: '16:00'
   });
   const [savingShift, setSavingShift] = useState(false);
+  const [deletingId, setDeletingId] = useState(null);
 
   const handleAddShiftTemplate = async (e) => {
     e.preventDefault();
-    if (!newShift.shift_name.trim()) return;
+    if (!selectedBranch?.id) {
+      alert('ไม่พบข้อมูลสาขา กรุณารีเฟรชหน้าจอ');
+      return;
+    }
+
+    const cleanName = newShift.shift_name.trim();
+    if (!cleanName) return;
+
+    const isDuplicate = shiftTemplates.some(
+      (s) => String(s.shift_name || '').trim().toLowerCase() === cleanName.toLowerCase()
+    );
+    if (isDuplicate) {
+      alert(`มีแม่แบบกะชื่อ "${cleanName}" อยู่แล้ว`);
+      return;
+    }
+
+    const cleanStart = normalizeTimeHHmm(newShift.start_time, '08:00');
+    const cleanEnd = normalizeTimeHHmm(newShift.end_time, '16:00');
+    if (cleanStart === cleanEnd) {
+      alert('เวลาเข้างานและเวลาออกงานต้องไม่เป็นเวลาเดียวกัน');
+      return;
+    }
+
     setSavingShift(true);
+    setActiveShopId(selectedBranch.id);
     try {
       const { error } = await supabase
         .from('shop_shifts')
         .insert([{
           shop_id: selectedBranch.id,
-          shift_name: newShift.shift_name.trim(),
-          start_time: newShift.start_time,
-          end_time: newShift.end_time
+          shift_name: cleanName,
+          start_time: cleanStart,
+          end_time: cleanEnd
         }]);
       if (error) throw error;
 
@@ -40,13 +69,29 @@ export default function ScheduleTemplatesTab({
   };
 
   const handleDeleteShiftTemplate = async (id, name) => {
-    if (!window.confirm(`ต้องการลบแม่แบบกะ "${name}" ใช่หรือไม่?`)) return;
+    if (!selectedBranch?.id || deletingId) return;
+    if (
+      !window.confirm(
+        `ต้องการลบแม่แบบกะ "${name}" ใช่หรือไม่?\n(แนะนำให้ตรวจสอบตารางกะที่ใช้งานกะนี้อยู่ก่อนลบ)`
+      )
+    ) {
+      return;
+    }
+
+    setDeletingId(id);
+    setActiveShopId(selectedBranch.id);
     try {
-      const { error } = await supabase.from('shop_shifts').delete().eq('id', id);
+      const { error } = await supabase
+        .from('shop_shifts')
+        .delete()
+        .eq('id', id)
+        .eq('shop_id', selectedBranch.id);
       if (error) throw error;
       onReload();
     } catch (err) {
       alert('ลบไม่สำเร็จ: ' + err.message);
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -94,7 +139,7 @@ export default function ScheduleTemplatesTab({
             <button
               type="submit"
               disabled={savingShift}
-              className="w-full py-3 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl shadow-sm transition cursor-pointer"
+              className="w-full py-3 bg-[#15803d] hover:bg-emerald-800 disabled:bg-gray-400 text-white font-bold rounded-2xl shadow-sm transition cursor-pointer disabled:cursor-not-allowed"
             >
               {savingShift ? 'กำลังบันทึก...' : '+ เพิ่มแม่แบบกะ'}
             </button>
@@ -120,14 +165,16 @@ export default function ScheduleTemplatesTab({
                   <div className="min-w-0">
                     <p className={`font-extrabold text-sm truncate ${pal.textClass}`}>{st.shift_name}</p>
                     <p className={`text-xs font-mono font-bold mt-0.5 ${pal.subTextClass}`}>
-                      เวลา {st.start_time} - {st.end_time} น.
+                      เวลา {normalizeTimeHHmm(st.start_time, '-')} - {normalizeTimeHHmm(st.end_time, '-')} น.
                     </p>
                   </div>
                 </div>
                 <button
+                  type="button"
+                  disabled={Boolean(deletingId)}
                   onClick={() => handleDeleteShiftTemplate(st.id, st.shift_name)}
                   title="ลบแม่แบบกะ"
-                  className="w-9 h-9 bg-white/80 hover:bg-red-100 text-red-500 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition"
+                  className="w-9 h-9 bg-white/80 hover:bg-red-100 disabled:opacity-50 disabled:cursor-not-allowed text-red-500 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition"
                 >
                   <Trash2 size={15} />
                 </button>

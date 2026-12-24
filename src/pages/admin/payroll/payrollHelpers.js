@@ -11,6 +11,7 @@ export const PAYROLL_PERIOD_OPTIONS = [
 ];
 
 const DATE_STR_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MONTH_STR_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
 const toUtcDayNum = (dateStr) => {
   const [y, m, d] = String(dateStr).split('-').map(Number);
@@ -19,22 +20,21 @@ const toUtcDayNum = (dateStr) => {
 
 // ฟังก์ชันคำนวณนาทีมาสาย (รองรับทั้งกะรายวัน กะคงที่ และกะข้ามเที่ยงคืน)
 export const calculateLateMinutes = (entryTimeStr, shiftStartStr) => {
-  if (!entryTimeStr || typeof shiftStartStr !== 'string' || !shiftStartStr.includes(':')) {
+  if (!entryTimeStr || typeof shiftStartStr !== 'string') {
+    return 0;
+  }
+
+  const timeMatch = shiftStartStr.trim().match(/^(\d{1,2}):(\d{2})/);
+  if (!timeMatch) return 0;
+
+  const shiftHour = Number(timeMatch[1]);
+  const shiftMinute = Number(timeMatch[2]);
+  if (shiftHour < 0 || shiftHour > 23 || shiftMinute < 0 || shiftMinute > 59) {
     return 0;
   }
 
   const entryDate = new Date(entryTimeStr);
   if (isNaN(entryDate.getTime())) return 0;
-
-  const [shiftHour, shiftMinute] = shiftStartStr.split(':').map(Number);
-  if (
-    Number.isNaN(shiftHour) ||
-    Number.isNaN(shiftMinute) ||
-    shiftHour < 0 || shiftHour > 23 ||
-    shiftMinute < 0 || shiftMinute > 59
-  ) {
-    return 0;
-  }
 
   const shiftDate = new Date(entryDate);
   shiftDate.setHours(shiftHour, shiftMinute, 0, 0);
@@ -72,8 +72,18 @@ export const calculateEntryHours = (entry) => {
 
   let outDate = new Date(outVal);
 
-  if (isNaN(outDate.getTime()) && typeof outVal === 'string' && outVal.includes(':')) {
-    const [h, m, s = 0] = outVal.split(':').map(Number);
+  if (isNaN(outDate.getTime()) && typeof outVal === 'string') {
+    const outMatch = outVal.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+    if (!outMatch) {
+      return { hours: 0, isIncomplete: true };
+    }
+    const h = Number(outMatch[1]);
+    const m = Number(outMatch[2]);
+    const s = outMatch[3] ? Number(outMatch[3]) : 0;
+    if (h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59) {
+      return { hours: 0, isIncomplete: true };
+    }
+
     outDate = new Date(inDate);
     outDate.setHours(h, m, s, 0);
 
@@ -89,25 +99,54 @@ export const calculateEntryHours = (entry) => {
   }
 
   const diffMs = outDate - inDate;
-  const hours = diffMs > 0 ? diffMs / (1000 * 60 * 60) : 0;
+  if (diffMs < 0) {
+    return { hours: 0, isIncomplete: false, isInvalidRange: true };
+  }
+  const hours = diffMs / (1000 * 60 * 60);
   return { hours, isIncomplete: false };
 };
 
 // แปลงวันที่เป็น YYYY-MM-DD ตามเวลาท้องถิ่น
 export const toLocalDateStr = (isoStr) => {
   if (!isoStr) return '';
+  if (typeof isoStr === 'string' && DATE_STR_RE.test(isoStr.trim())) {
+    return isoStr.trim();
+  }
   const d = new Date(isoStr);
   if (isNaN(d.getTime())) return '';
-  const offset = d.getTimezoneOffset() * 60000;
-  return new Date(d.getTime() - offset).toISOString().slice(0, 10);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 };
 
-// แปลงสตริง YYYY-MM-DD เป็นรูปแบบวันที่ไทยสั้นๆ โดยไม่คลาดเคลื่อนจาก Timezone
+// แปลงสตริง YYYY-MM-DD หรือ ISO Timestamp เป็นรูปแบบวันที่ไทยสั้นๆ โดยไม่คลาดเคลื่อนจาก Timezone
 export const formatThaiDate = (dateStr) => {
   if (!dateStr) return '';
-  const parts = String(dateStr).slice(0, 10).split('-').map(Number);
-  if (parts.length !== 3 || parts.some(isNaN)) return String(dateStr);
-  const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+  const raw = String(dateStr).trim();
+  if (!raw) return '';
+
+  let dt = null;
+  if (raw.includes('T')) {
+    const parsed = new Date(raw);
+    if (!isNaN(parsed.getTime())) dt = parsed;
+  } else {
+    const datePart = raw.slice(0, 10);
+    if (DATE_STR_RE.test(datePart)) {
+      const [y, m, d] = datePart.split('-').map(Number);
+      const parsed = new Date(y, m - 1, d);
+      if (
+        !isNaN(parsed.getTime()) &&
+        parsed.getFullYear() === y &&
+        parsed.getMonth() === m - 1 &&
+        parsed.getDate() === d
+      ) {
+        dt = parsed;
+      }
+    }
+  }
+
+  if (!dt) return raw;
   return dt.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
 };
 
@@ -144,7 +183,7 @@ export const getPeriodDateStrings = (monthStr, periodKey) => {
       : { startStr: rawEnd, endStr: rawStart };
   }
 
-  if (!monthStr || !/^\d{4}-\d{2}$/.test(String(monthStr))) return null;
+  if (!monthStr || !MONTH_STR_RE.test(String(monthStr))) return null;
   const [year, monthNum] = String(monthStr).split('-').map(Number);
   const mm = String(monthNum).padStart(2, '0');
   const lastDay = String(new Date(year, monthNum, 0).getDate()).padStart(2, '0');
@@ -163,7 +202,7 @@ export const getPeriodDateStrings = (monthStr, periodKey) => {
 // คืนค่ารายการเดือน (YYYY-MM) ทั้งหมดที่ช่วงวันที่พาดผ่าน (รองรับช่วงกำหนดเองข้ามเดือน)
 export const getMonthsInRange = (startStr, endStr, fallbackMonth = '') => {
   const monthSet = new Set();
-  if (fallbackMonth && /^\d{4}-\d{2}$/.test(fallbackMonth)) {
+  if (fallbackMonth && MONTH_STR_RE.test(fallbackMonth)) {
     monthSet.add(fallbackMonth);
   }
   if (DATE_STR_RE.test(startStr || '') && DATE_STR_RE.test(endStr || '')) {
@@ -172,7 +211,12 @@ export const getMonthsInRange = (startStr, endStr, fallbackMonth = '') => {
     let [y, m] = s.slice(0, 7).split('-').map(Number);
     const [ey, em] = e.slice(0, 7).split('-').map(Number);
     let guard = 0;
-    while ((y < ey || (y === ey && m <= em)) && guard < 24) {
+    while (
+      m >= 1 && m <= 12 &&
+      em >= 1 && em <= 12 &&
+      (y < ey || (y === ey && m <= em)) &&
+      guard < 24
+    ) {
       monthSet.add(`${y}-${String(m).padStart(2, '0')}`);
       m += 1;
       if (m > 12) {
@@ -456,6 +500,12 @@ export const generateEmployeePayslipDataUrl = ({
   const ctx = canvas.getContext('2d');
 
   const isPartTime = emp.employment_type === 'part_time';
+  const salaryRate = emp.salary_rate || 0;
+  const hoursWorked = emp.hoursWorked || 0;
+  const daysWorked = emp.daysWorked || 0;
+  const lateMinutes = emp.lateMinutes || 0;
+  const lateRate = emp.late_penalty_rate || 0;
+
   const grossVal = paidData ? (paidData.grossAmount ?? 0) : (emp.grossSalary || 0);
   const otVal = paidData ? (paidData.otAmount ?? 0) : (emp.otAmount || 0);
   const otCount = emp.otEntries?.length || 0;
@@ -550,7 +600,7 @@ export const generateEmployeePayslipDataUrl = ({
   ctx.fillStyle = '#0f172a';
   ctx.font = 'bold 34px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText(
-    fitText(ctx, `${emp.name} (${emp.position || 'พนักงาน'})`, innerWidth),
+    fitText(ctx, `${emp.name || 'ไม่ระบุชื่อ'} (${emp.position || 'พนักงาน'})`, innerWidth),
     innerLeft,
     y + 46
   );
@@ -560,7 +610,7 @@ export const generateEmployeePayslipDataUrl = ({
   ctx.fillText(
     fitText(
       ctx,
-      `ประเภท: ${isPartTime ? 'พาร์ทไทม์ (รายชั่วโมง)' : 'ประจำ (รายวัน)'}  |  อัตราค่าจ้าง: ฿${emp.salary_rate}/${isPartTime ? 'ชม.' : 'วัน'}`,
+      `ประเภท: ${isPartTime ? 'พาร์ทไทม์ (รายชั่วโมง)' : 'ประจำ (รายวัน)'}  |  อัตราค่าจ้าง: ฿${salaryRate}/${isPartTime ? 'ชม.' : 'วัน'}`,
       innerWidth
     ),
     innerLeft,
@@ -591,12 +641,12 @@ export const generateEmployeePayslipDataUrl = ({
   ctx.fillStyle = '#0f172a';
   ctx.font = 'bold 28px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText(
-    isPartTime ? `${emp.hoursWorked} ชม. (${emp.daysWorked} วัน)` : `${emp.daysWorked} วัน`,
+    isPartTime ? `${hoursWorked} ชม. (${daysWorked} วัน)` : `${daysWorked} วัน`,
     innerLeft + 32,
     y + 84
   );
-  ctx.fillStyle = emp.lateMinutes > 0 ? '#ea580c' : '#0f172a';
-  ctx.fillText(`${emp.lateMinutes} นาที (฿${emp.late_penalty_rate || 0}/นาที)`, midX + 24, y + 84);
+  ctx.fillStyle = lateMinutes > 0 ? '#ea580c' : '#0f172a';
+  ctx.fillText(`${lateMinutes} นาที (฿${lateRate}/นาที)`, midX + 24, y + 84);
 
   // รายการเงินได้ (+)
   y += 164;
@@ -619,8 +669,8 @@ export const generateEmployeePayslipDataUrl = ({
     fitText(
       ctx,
       isPartTime
-        ? `ค่าจ้างพื้นฐาน (${emp.hoursWorked} ชม. × ฿${emp.salary_rate})`
-        : `ค่าจ้างพื้นฐาน (${emp.daysWorked} วัน × ฿${emp.salary_rate})`,
+        ? `ค่าจ้างพื้นฐาน (${hoursWorked} ชม. × ฿${salaryRate})`
+        : `ค่าจ้างพื้นฐาน (${daysWorked} วัน × ฿${salaryRate})`,
       innerWidth - grossW - 32
     ),
     innerLeft,
@@ -668,7 +718,7 @@ export const generateEmployeePayslipDataUrl = ({
   })}`;
   ctx.fillStyle = '#334155';
   ctx.font = '25px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText(`หักมาสาย (${emp.lateMinutes} นาที)`, innerLeft, y);
+  ctx.fillText(`หักมาสาย (${lateMinutes} นาที)`, innerLeft, y);
   ctx.fillStyle = lateVal > 0 ? '#dc2626' : '#64748b';
   ctx.font = 'bold 27px -apple-system, BlinkMacSystemFont, sans-serif';
   drawRightTextSafe(ctx, lateFormatted, innerRight, y, 300);
@@ -789,7 +839,7 @@ export const exportPayrollTableImage = async ({
   const colWidths = headers.map((h, colIdx) => {
     if (colIdx === 0) return 78;
     if (colIdx === 1) return 270;
-    return Math.max(160, h.length * 16 + 36);
+    return Math.max(160, String(h || '').length * 16 + 36);
   });
 
   const tableWidth = colWidths.reduce((a, b) => a + b, 0);

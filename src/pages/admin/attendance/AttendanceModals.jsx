@@ -32,12 +32,16 @@ export function PhotoPreviewModal({ previewPhoto, onClose }) {
           </button>
         </div>
 
-        <div className="bg-black flex items-center justify-center max-h-[70dvh] overflow-hidden">
-          <img
-            src={previewPhoto.url}
-            alt={previewPhoto.title}
-            className="w-full h-auto max-h-[70dvh] object-contain"
-          />
+        <div className="bg-black flex items-center justify-center max-h-[70dvh] min-h-[200px] overflow-hidden">
+          {previewPhoto.url ? (
+            <img
+              src={previewPhoto.url}
+              alt={previewPhoto.title || 'รูปถ่ายลงเวลา'}
+              className="w-full h-auto max-h-[70dvh] object-contain"
+            />
+          ) : (
+            <p className="text-gray-400 text-xs sm:text-sm py-10">ไม่พบรูปภาพ</p>
+          )}
         </div>
 
         <div className="p-3.5 bg-white text-center">
@@ -64,6 +68,10 @@ export function AttendanceEntryModal({
   onShiftLookup
 }) {
   if (!entryModal.open) return null;
+
+  const isWarningHint =
+    typeof entryModal.shiftHint === 'string' &&
+    (entryModal.shiftHint.includes('หมายเหตุ') || entryModal.shiftHint.includes('ไม่สำเร็จ'));
 
   return (
     <div
@@ -94,7 +102,7 @@ export function AttendanceEntryModal({
             type="button"
             disabled={isSavingEntry}
             onClick={onClose}
-            className="w-8 h-8 bg-gray-100 hover:bg-gray-200 text-gray-500 rounded-full flex items-center justify-center cursor-pointer shrink-0"
+            className="w-8 h-8 bg-gray-100 hover:bg-gray-200 disabled:opacity-50 disabled:cursor-not-allowed text-gray-500 rounded-full flex items-center justify-center cursor-pointer shrink-0"
           >
             <X size={16} />
           </button>
@@ -102,7 +110,7 @@ export function AttendanceEntryModal({
 
         <form onSubmit={onSave} className="space-y-3.5">
           {entryModal.mode === 'create' && (
-            <div>
+            <div className="min-w-0">
               <label className="font-bold text-gray-700 block mb-1">เลือกพนักงาน</label>
               <select
                 value={entryModal.userId}
@@ -112,13 +120,14 @@ export function AttendanceEntryModal({
                   setEntryModal((prev) => ({
                     ...prev,
                     userId: newUserId,
-                    empName: emp?.name || ''
+                    empName: emp?.name || '',
+                    ...(!newUserId ? { shiftHint: '' } : {})
                   }));
                   if (newUserId && entryModal.workDate) {
                     onShiftLookup(newUserId, entryModal.workDate, true);
                   }
                 }}
-                className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-semibold cursor-pointer"
+                className="w-full max-w-full min-w-0 p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-semibold box-border cursor-pointer"
                 required
               >
                 <option value="">-- เลือกพนักงาน --</option>
@@ -131,30 +140,38 @@ export function AttendanceEntryModal({
             </div>
           )}
 
-          <div>
+          <div className="min-w-0">
             <label className="font-bold text-gray-700 block mb-1">วันที่ทำงาน</label>
             <input
               type="date"
               value={entryModal.workDate}
               onChange={(e) => {
                 const newDate = e.target.value;
-                setEntryModal((prev) => ({ ...prev, workDate: newDate }));
+                setEntryModal((prev) => ({
+                  ...prev,
+                  workDate: newDate,
+                  ...(!newDate ? { shiftHint: '' } : {})
+                }));
                 if (newDate && entryModal.userId) {
                   onShiftLookup(entryModal.userId, newDate, entryModal.mode === 'create');
                 }
               }}
-              className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-mono font-bold"
+              className="w-full max-w-full min-w-0 p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-mono font-bold box-border appearance-none"
               required
             />
             {entryModal.shiftHint && (
-              <p className="text-[11px] font-semibold text-emerald-700 mt-1 px-1">
+              <p
+                className={`text-[11px] font-semibold mt-1 px-1 ${
+                  isWarningHint ? 'text-amber-700' : 'text-emerald-700'
+                }`}
+              >
                 {entryModal.shiftHint}
               </p>
             )}
           </div>
 
           <div className="grid grid-cols-2 gap-3">
-            <div>
+            <div className="min-w-0">
               <label className="font-bold text-gray-700 block mb-1">เวลาเข้างาน</label>
               <input
                 type="time"
@@ -162,19 +179,20 @@ export function AttendanceEntryModal({
                 onChange={(e) =>
                   setEntryModal((prev) => ({ ...prev, checkInTime: e.target.value }))
                 }
-                className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-mono font-bold text-center"
+                className="w-full max-w-full min-w-0 p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-mono font-bold text-center box-border appearance-none"
                 required
               />
             </div>
 
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center justify-between gap-1 mb-1">
-                <label className="font-bold text-gray-700">เวลาออกงาน</label>
+                <label className="font-bold text-gray-700 truncate">เวลาออกงาน</label>
                 {entryModal.checkOutTime && (
                   <button
                     type="button"
+                    disabled={isSavingEntry}
                     onClick={() => setEntryModal((prev) => ({ ...prev, checkOutTime: '' }))}
-                    className="text-[10px] font-bold text-amber-700 hover:text-amber-900 flex items-center space-x-0.5 cursor-pointer whitespace-nowrap"
+                    className="text-[10px] font-bold text-amber-700 hover:text-amber-900 disabled:opacity-50 disabled:cursor-not-allowed flex items-center space-x-0.5 cursor-pointer whitespace-nowrap shrink-0"
                     title="ล้างเวลาออกงานเพื่อให้พนักงานกดออกเอง"
                   >
                     <RotateCcw size={11} />
@@ -188,16 +206,16 @@ export function AttendanceEntryModal({
                 onChange={(e) =>
                   setEntryModal((prev) => ({ ...prev, checkOutTime: e.target.value }))
                 }
-                className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-mono font-bold text-center"
+                className="w-full max-w-full min-w-0 p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-mono font-bold text-center box-border appearance-none"
               />
             </div>
           </div>
 
           <p className="text-[11px] text-gray-500 bg-gray-50 p-2.5 rounded-xl border border-gray-100 leading-relaxed">
-            • หากเวลาออกงานน้อยกว่าเวลาเข้างาน (เช่น เข้า 16:00 ออก 00:30) ระบบจะนับเป็นวันถัดไปอัตโนมัติ และคำนวณนาทีมาสายใหม่ตามตารางกะของวันนั้น
+            หากเวลาออกงานน้อยกว่าเวลาเข้างาน (เช่น เข้า 16:00 ออก 00:30) ระบบจะนับเป็นวันถัดไปอัตโนมัติ และคำนวณนาทีมาสายใหม่ตามตารางกะของวันนั้น
           </p>
 
-          <div>
+          <div className="min-w-0">
             <label className="font-bold text-gray-700 block mb-1">หมายเหตุการแก้ไข (ถ้ามี)</label>
             <input
               type="text"
@@ -206,7 +224,7 @@ export function AttendanceEntryModal({
               onChange={(e) =>
                 setEntryModal((prev) => ({ ...prev, adminNote: e.target.value }))
               }
-              className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600"
+              className="w-full max-w-full min-w-0 p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 box-border"
             />
           </div>
 
@@ -215,14 +233,14 @@ export function AttendanceEntryModal({
               type="button"
               disabled={isSavingEntry}
               onClick={onClose}
-              className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-2xl transition cursor-pointer"
+              className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 disabled:opacity-50 disabled:cursor-not-allowed text-gray-700 font-bold rounded-2xl transition cursor-pointer"
             >
               ยกเลิก
             </button>
             <button
               type="submit"
               disabled={isSavingEntry}
-              className="flex-1 py-3 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl shadow-md transition flex items-center justify-center space-x-1.5 cursor-pointer disabled:bg-gray-400"
+              className="flex-1 py-3 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl shadow-md transition flex items-center justify-center space-x-1.5 cursor-pointer disabled:bg-gray-400 disabled:cursor-not-allowed"
             >
               <Check size={16} />
               <span>{isSavingEntry ? 'กำลังบันทึก...' : 'บันทึกข้อมูล'}</span>
@@ -267,7 +285,7 @@ export function DeleteAttendanceModal({
             type="button"
             disabled={isDeletingEntry}
             onClick={onClose}
-            className="flex-1 py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-2xl text-xs cursor-pointer"
+            className="flex-1 py-2.5 bg-gray-100 hover:bg-gray-200 disabled:opacity-50 disabled:cursor-not-allowed text-gray-700 font-bold rounded-2xl text-xs cursor-pointer"
           >
             ยกเลิก
           </button>
@@ -275,7 +293,7 @@ export function DeleteAttendanceModal({
             type="button"
             disabled={isDeletingEntry}
             onClick={onConfirm}
-            className="flex-1 py-2.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-2xl text-xs shadow-sm cursor-pointer disabled:bg-gray-400"
+            className="flex-1 py-2.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-2xl text-xs shadow-sm cursor-pointer disabled:bg-gray-400 disabled:cursor-not-allowed"
           >
             {isDeletingEntry ? 'กำลังลบ...' : 'ลบรายการนี้'}
           </button>

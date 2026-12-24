@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import {
   X, FileSpreadsheet, Download, Calendar, CreditCard, Banknote, Clock,
-  Layers, AlertTriangle
+  Layers, AlertTriangle, Loader2, AlertCircle
 } from 'lucide-react';
 import { supabase } from '../../../services/supabaseClient';
 import {
@@ -18,7 +18,8 @@ const formatOverlapShort = (cov, isCovered, isPartial) => {
   if (recs.length === 0) return '-';
   if (recs.length === 1) {
     const r = recs[0];
-    const shortLabel = r.periodLabel.replace(/\s*\(.*?\)\s*/g, '').trim() || r.periodLabel;
+    const baseLabel = String(r.periodLabel || r.period || '');
+    const shortLabel = baseLabel.replace(/\s*\(.*?\)\s*/g, '').trim() || baseLabel || '-';
     const methodTag = r.paymentMethod === 'cash' ? 'สด' : 'โอน';
     return isPartial
       ? `${cov.coveredDays}/${cov.totalTargetDays}วัน ${shortLabel}`
@@ -29,14 +30,27 @@ const formatOverlapShort = (cov, isCovered, isPartial) => {
     : `รวม ${recs.length} รอบ`;
 };
 
+const getYearOptions = (selectedYear) => {
+  const currentYear = new Date().getFullYear();
+  const years = new Set();
+  for (let y = currentYear - 2; y <= currentYear + 2; y += 1) {
+    years.add(y);
+  }
+  const parsedSelected = Number(selectedYear);
+  if (Number.isInteger(parsedSelected) && parsedSelected >= 2000 && parsedSelected <= 2100) {
+    years.add(parsedSelected);
+  }
+  return Array.from(years).sort((a, b) => a - b);
+};
+
 export default function PayrollSummaryReportModal({
   isOpen,
   onClose,
   selectedBranch,
   selectedMonth,
   currentPeriodLabel,
-  employees,
-  paidRecords,
+  employees = [],
+  paidRecords = {},
   payrollCoverageByEmp = {}
 }) {
   const [reportTab, setReportTab] = useState('monthly'); // 'monthly' | 'yearly'
@@ -45,18 +59,43 @@ export default function PayrollSummaryReportModal({
   );
   const [yearlyPayrolls, setYearlyPayrolls] = useState([]);
   const [loadingYear, setLoadingYear] = useState(false);
+  const [yearlyError, setYearlyError] = useState('');
+  const [yearReloadTick, setYearReloadTick] = useState(0);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportError, setExportError] = useState('');
 
   useEffect(() => {
     if (isOpen && selectedMonth) {
       setSelectedYear(selectedMonth.slice(0, 4));
+      setExportError('');
     }
   }, [isOpen, selectedMonth]);
 
   useEffect(() => {
+    setExportError('');
+  }, [reportTab, selectedYear]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape' && !isExporting) {
+        onClose?.();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, isExporting, onClose]);
+
+  useEffect(() => {
     if (!isOpen || reportTab !== 'yearly' || !selectedBranch?.id) return;
+
+    let cancelled = false;
 
     const fetchYearlyData = async () => {
       setLoadingYear(true);
+      setYearlyError('');
+      setYearlyPayrolls([]);
+
       try {
         // ไม่ดึง transfer_slip_url (รูป Base64) เพื่อให้โหลดรายงานทั้งปีได้รวดเร็ว
         let res = await supabase
@@ -81,29 +120,47 @@ export default function PayrollSummaryReportModal({
           }
         }
 
-        if (!res.error) {
-          setYearlyPayrolls(
-            (res.data || []).map((row) => ({
-              ...row,
-              payment_method: row.payment_method === 'cash' ? 'cash' : 'transfer'
-            }))
-          );
+        if (cancelled) return;
+
+        if (res.error) {
+          throw res.error;
         }
+
+        setYearlyPayrolls(
+          (res.data || []).map((row) => ({
+            ...row,
+            payment_method: row.payment_method === 'cash' ? 'cash' : 'transfer'
+          }))
+        );
       } catch (err) {
+        if (cancelled) return;
         console.error('Error loading yearly payrolls:', err);
+        setYearlyPayrolls([]);
+        setYearlyError(
+          `โหลดข้อมูลสรุปรายปี ${selectedYear} ไม่สำเร็จ (${err?.message || 'เชื่อมต่อฐานข้อมูลไม่ได้'})`
+        );
       } finally {
-        setLoadingYear(false);
+        if (!cancelled) {
+          setLoadingYear(false);
+        }
       }
     };
 
     fetchYearlyData();
-  }, [isOpen, reportTab, selectedYear, selectedBranch?.id]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, reportTab, selectedYear, selectedBranch?.id, yearReloadTick]);
 
   if (!isOpen) return null;
 
+  const yearOptions = getYearOptions(selectedYear);
   const shortMonths = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
   const fmtMoney = (val) =>
     Number(val || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtCompact = (val) =>
+    Number(val || 0).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 
   // เตรียมข้อมูลตารางรายเดือน (รองรับสถานะ จ่ายรอบอื่นแล้ว / จ่ายบางส่วน)
   const monthlyRows = employees.map((emp, index) => {
@@ -113,12 +170,14 @@ export default function PayrollSummaryReportModal({
     const isPartial = !paid && cov?.status === 'partial';
     const overlapRecords = cov?.overlapRecords || [];
     const isPartTime = emp.employment_type === 'part_time';
-    const workText = isPartTime ? `${emp.hoursWorked} ชม.` : `${emp.daysWorked} วัน`;
-    const gross = paid ? Number(paid.grossAmount || 0) : Number(emp.grossSalary || 0);
-    const ot = paid ? Number(paid.otAmount || 0) : Number(emp.otAmount || 0);
-    const late = paid ? Number(paid.latePenalty || 0) : Number(emp.latePenalty || 0);
-    const adv = paid ? Number(paid.advanceDeduction || 0) : Number(emp.advanceDeduction || 0);
-    const net = paid ? Number(paid.finalNet || 0) : Number(emp.netSalary || 0);
+    const workText = isPartTime
+      ? `${Number(emp.hoursWorked || 0)} ชม.`
+      : `${Number(emp.daysWorked || 0)} วัน`;
+    const gross = paid ? Number(paid.grossAmount ?? 0) : Number(emp.grossSalary || 0);
+    const ot = paid ? Number(paid.otAmount ?? 0) : Number(emp.otAmount || 0);
+    const late = paid ? Number(paid.latePenalty ?? 0) : Number(emp.latePenalty || 0);
+    const adv = paid ? Number(paid.advanceDeduction ?? 0) : Number(emp.advanceDeduction || 0);
+    const net = paid ? Number(paid.finalNet ?? 0) : Number(emp.netSalary || 0);
     const paymentMethod = paid ? (paid.paymentMethod === 'cash' ? 'cash' : 'transfer') : null;
     const statusText = paid
       ? paymentMethod === 'cash'
@@ -133,7 +192,7 @@ export default function PayrollSummaryReportModal({
     return {
       id: emp.id,
       index: index + 1,
-      name: emp.name,
+      name: emp.name || 'ไม่ระบุชื่อ',
       typeLabel: isPartTime ? 'พาร์ทไทม์' : 'ประจำ',
       workText,
       gross,
@@ -186,9 +245,9 @@ export default function PayrollSummaryReportModal({
       id: emp.id,
       cells: [
         index + 1,
-        emp.name,
-        ...monthTotals.map((val) => (val > 0 ? val.toLocaleString('en-US', { minimumFractionDigits: 0 }) : '-')),
-        yearTotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+        emp.name || 'ไม่ระบุชื่อ',
+        ...monthTotals.map((val) => (val > 0 ? fmtCompact(val) : '-')),
+        fmtMoney(yearTotal)
       ],
       monthTotals,
       yearTotal
@@ -201,7 +260,7 @@ export default function PayrollSummaryReportModal({
   const grandYearlyTotal = yearlyRows.reduce((sum, r) => sum + r.yearTotal, 0);
 
   const empIdSet = new Set(employees.map((e) => e.id));
-  const empNameById = Object.fromEntries(employees.map((e) => [e.id, e.name]));
+  const empNameById = Object.fromEntries(employees.map((e) => [e.id, e.name || 'พนักงาน']));
   const matchedYearlyPayrolls = yearlyPayrolls.filter((p) => empIdSet.has(p.user_id));
   const yearlyTransferRecords = matchedYearlyPayrolls.filter((p) => p.payment_method !== 'cash');
   const yearlyCashRecords = matchedYearlyPayrolls.filter((p) => p.payment_method === 'cash');
@@ -243,75 +302,91 @@ export default function PayrollSummaryReportModal({
     }
   });
 
-  const handleDownloadExcelImage = () => {
+  const handleDownloadExcelImage = async () => {
+    if (isExporting) return;
+    if (reportTab === 'yearly' && (loadingYear || yearlyError)) return;
+
+    setIsExporting(true);
+    setExportError('');
     const shopName = selectedBranch?.shop_name || 'สาขาหลัก';
-    if (reportTab === 'monthly') {
-      const headers = hasOverlapAny
-        ? ['ลำดับ', 'ชื่อพนักงาน', 'ประเภท', 'เวลาทำงาน', 'ค่าจ้างรวม', 'ค่า OT', 'หักสาย', 'หักเบิก', 'สถานะ', 'รอบที่จ่ายทับซ้อน', 'รับสุทธิ (บาท)']
-        : ['ลำดับ', 'ชื่อพนักงาน', 'ประเภท', 'เวลาทำงาน', 'ค่าจ้างรวม', 'ค่า OT', 'หักสาย', 'หักเบิก', 'สถานะ', 'รับสุทธิ (บาท)'];
 
-      const rows = monthlyRows.map((r) => {
-        const base = [
-          r.index,
-          r.name,
-          r.typeLabel,
-          r.workText,
-          r.gross.toFixed(2),
-          r.ot > 0 ? `+${r.ot.toFixed(2)}` : '0.00',
-          r.late > 0 ? `-${r.late.toFixed(2)}` : '0.00',
-          r.adv > 0 ? `-${r.adv.toFixed(2)}` : '0.00',
-          r.statusText
-        ];
-        if (hasOverlapAny) base.push(r.overlapShortText);
-        base.push(r.net.toFixed(2));
-        return base;
-      });
+    try {
+      if (reportTab === 'monthly') {
+        const headers = hasOverlapAny
+          ? ['ลำดับ', 'ชื่อพนักงาน', 'ประเภท', 'เวลาทำงาน', 'ค่าจ้างรวม', 'ค่า OT', 'หักสาย', 'หักเบิก', 'สถานะ', 'รอบที่จ่ายทับซ้อน', 'รับสุทธิ (บาท)']
+          : ['ลำดับ', 'ชื่อพนักงาน', 'ประเภท', 'เวลาทำงาน', 'ค่าจ้างรวม', 'ค่า OT', 'หักสาย', 'หักเบิก', 'สถานะ', 'รับสุทธิ (บาท)'];
 
-      const footerRow = [
-        '',
-        `รวมทั้งหมด (${employees.length} คน)`,
-        '',
-        '',
-        sumMonthlyGross.toFixed(2),
-        sumMonthlyOt > 0 ? `+${sumMonthlyOt.toFixed(2)}` : '0.00',
-        sumMonthlyLate > 0 ? `-${sumMonthlyLate.toFixed(2)}` : '0.00',
-        sumMonthlyAdv > 0 ? `-${sumMonthlyAdv.toFixed(2)}` : '0.00',
-        ''
-      ];
-      if (hasOverlapAny) footerRow.push('');
-      footerRow.push(`฿${fmtMoney(sumMonthlyNet)}`);
+        const rows = monthlyRows.map((r) => {
+          const base = [
+            r.index,
+            r.name,
+            r.typeLabel,
+            r.workText,
+            r.gross.toFixed(2),
+            r.ot > 0 ? `+${r.ot.toFixed(2)}` : '0.00',
+            r.late > 0 ? `-${r.late.toFixed(2)}` : '0.00',
+            r.adv > 0 ? `-${r.adv.toFixed(2)}` : '0.00',
+            r.statusText
+          ];
+          if (hasOverlapAny) base.push(r.overlapShortText);
+          base.push(r.net.toFixed(2));
+          return base;
+        });
 
-      const extraSubtitle = [
-        coveredMonthlyRows.length > 0 ? `จ่ายรอบอื่นแล้ว: ${coveredMonthlyRows.length} คน` : '',
-        partialMonthlyRows.length > 0 ? `จ่ายบางส่วน: ${partialMonthlyRows.length} คน` : ''
-      ]
-        .filter(Boolean)
-        .join(' | ');
-
-      exportPayrollTableImage({
-        title: `ตารางสรุปเงินเดือนพนักงาน - ร้าน${shopName}`,
-        subtitle: `ประจำเดือน: ${selectedMonth} | งวด: ${currentPeriodLabel} | โอน: ฿${fmtMoney(sumMonthlyTransfer)} | เงินสด: ฿${fmtMoney(sumMonthlyCash)}${extraSubtitle ? ` | ${extraSubtitle}` : ''}`,
-        headers,
-        rows,
-        footerRow,
-        fileName: `Payroll_${shopName}_${selectedMonth}.png`
-      });
-    } else {
-      exportPayrollTableImage({
-        title: `รายงานสรุปยอดจ่ายเงินเดือนรายปี ${selectedYear} - ร้าน${shopName}`,
-        subtitle: `ยอดจ่ายสุทธิ (รวมค่า OT) ปี ${selectedYear} | โอน: ฿${fmtMoney(yearlyTransferTotal)} | เงินสด: ฿${fmtMoney(yearlyCashTotal)}${yearlyOverlaps.length > 0 ? ` | พบช่วงวันที่ทับซ้อน ${yearlyOverlaps.length} คู่` : ''}`,
-        headers: ['ลำดับ', 'ชื่อพนักงาน', ...shortMonths, 'รวมทั้งปี (บาท)'],
-        rows: yearlyRows.map((r) => r.cells),
-        footerRow: [
+        const footerRow = [
           '',
-          'รวมรายจ่ายทั้งร้าน',
-          ...yearlyColTotals.map((v) => (v > 0 ? v.toLocaleString('en-US', { minimumFractionDigits: 0 }) : '-')),
-          `฿${fmtMoney(grandYearlyTotal)}`
-        ],
-        fileName: `Payroll_Yearly_${shopName}_${selectedYear}.png`
-      });
+          `รวมทั้งหมด (${employees.length} คน)`,
+          '',
+          '',
+          sumMonthlyGross.toFixed(2),
+          sumMonthlyOt > 0 ? `+${sumMonthlyOt.toFixed(2)}` : '0.00',
+          sumMonthlyLate > 0 ? `-${sumMonthlyLate.toFixed(2)}` : '0.00',
+          sumMonthlyAdv > 0 ? `-${sumMonthlyAdv.toFixed(2)}` : '0.00',
+          ''
+        ];
+        if (hasOverlapAny) footerRow.push('');
+        footerRow.push(`฿${fmtMoney(sumMonthlyNet)}`);
+
+        const extraSubtitle = [
+          coveredMonthlyRows.length > 0 ? `จ่ายรอบอื่นแล้ว: ${coveredMonthlyRows.length} คน` : '',
+          partialMonthlyRows.length > 0 ? `จ่ายบางส่วน: ${partialMonthlyRows.length} คน` : ''
+        ]
+          .filter(Boolean)
+          .join(' | ');
+
+        await exportPayrollTableImage({
+          title: `ตารางสรุปเงินเดือนพนักงาน - ร้าน${shopName}`,
+          subtitle: `ประจำเดือน: ${selectedMonth} | งวด: ${currentPeriodLabel} | โอน: ฿${fmtMoney(sumMonthlyTransfer)} | เงินสด: ฿${fmtMoney(sumMonthlyCash)}${extraSubtitle ? ` | ${extraSubtitle}` : ''}`,
+          headers,
+          rows,
+          footerRow,
+          fileName: `Payroll_${shopName}_${selectedMonth}.png`
+        });
+      } else {
+        await exportPayrollTableImage({
+          title: `รายงานสรุปยอดจ่ายเงินเดือนรายปี ${selectedYear} - ร้าน${shopName}`,
+          subtitle: `ยอดจ่ายสุทธิ (รวมค่า OT) ปี ${selectedYear} | โอน: ฿${fmtMoney(yearlyTransferTotal)} | เงินสด: ฿${fmtMoney(yearlyCashTotal)}${yearlyOverlaps.length > 0 ? ` | พบช่วงวันที่ทับซ้อน ${yearlyOverlaps.length} คู่` : ''}`,
+          headers: ['ลำดับ', 'ชื่อพนักงาน', ...shortMonths, 'รวมทั้งปี (บาท)'],
+          rows: yearlyRows.map((r) => r.cells),
+          footerRow: [
+            '',
+            'รวมรายจ่ายทั้งร้าน',
+            ...yearlyColTotals.map((v) => (v > 0 ? fmtCompact(v) : '-')),
+            `฿${fmtMoney(grandYearlyTotal)}`
+          ],
+          fileName: `Payroll_Yearly_${shopName}_${selectedYear}.png`
+        });
+      }
+    } catch (err) {
+      console.error('Export payroll table image failed:', err);
+      setExportError('บันทึกรูปตารางไม่สำเร็จ กรุณาลองใหม่อีกครั้ง');
+    } finally {
+      setIsExporting(false);
     }
   };
+
+  const isDownloadDisabled =
+    isExporting || (reportTab === 'yearly' && (loadingYear || Boolean(yearlyError)));
 
   return (
     <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200">
@@ -336,13 +411,25 @@ export default function PayrollSummaryReportModal({
             <button
               type="button"
               onClick={handleDownloadExcelImage}
-              className="px-3 py-2 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-xl text-xs flex items-center space-x-1.5 shadow-sm transition active:scale-95 cursor-pointer"
+              disabled={isDownloadDisabled}
+              className="px-3 py-2 bg-[#15803d] hover:bg-emerald-800 disabled:bg-gray-300 disabled:text-gray-500 disabled:cursor-not-allowed text-white font-bold rounded-xl text-xs flex items-center space-x-1.5 shadow-sm transition active:scale-95 cursor-pointer"
             >
-              <Download size={15} />
-              <span>บันทึกรูปตาราง</span>
+              {isExporting ? (
+                <>
+                  <Loader2 size={15} className="animate-spin" />
+                  <span>กำลังสร้างรูป...</span>
+                </>
+              ) : (
+                <>
+                  <Download size={15} />
+                  <span>บันทึกรูปตาราง</span>
+                </>
+              )}
             </button>
             <button
+              type="button"
               onClick={onClose}
+              aria-label="ปิดหน้าต่าง"
               className="w-8 h-8 bg-gray-100 hover:bg-gray-200 text-gray-500 rounded-full flex items-center justify-center transition cursor-pointer"
             >
               <X size={18} />
@@ -382,7 +469,7 @@ export default function PayrollSummaryReportModal({
                 onChange={(e) => setSelectedYear(e.target.value)}
                 className="font-bold text-gray-800 bg-transparent focus:outline-none cursor-pointer"
               >
-                {[2024, 2025, 2026, 2027, 2028].map((y) => (
+                {yearOptions.map((y) => (
                   <option key={y} value={String(y)}>
                     ปี {y}
                   </option>
@@ -394,6 +481,13 @@ export default function PayrollSummaryReportModal({
 
         {/* พื้นที่ตารางเสมือน Excel เลื่อนซ้าย-ขวาได้ */}
         <div className="p-4 sm:p-6 overflow-auto flex-1 bg-white space-y-3">
+          {exportError && (
+            <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-3 py-2 text-xs font-semibold flex items-center space-x-2">
+              <AlertCircle size={15} className="shrink-0" />
+              <span>{exportError}</span>
+            </div>
+          )}
+
           {reportTab === 'monthly' ? (
             <>
               {/* สรุปยอดแยกช่องทางจ่าย & สถานะความครอบคลุม (รายเดือน) */}
@@ -600,7 +694,22 @@ export default function PayrollSummaryReportModal({
               </div>
             </>
           ) : loadingYear ? (
-            <div className="text-center py-12 text-gray-400 text-xs">กำลังโหลดสรุปข้อมูลทั้งปี {selectedYear}...</div>
+            <div className="text-center py-12 text-gray-400 text-xs flex items-center justify-center space-x-2">
+              <Loader2 size={16} className="animate-spin" />
+              <span>กำลังโหลดสรุปข้อมูลทั้งปี {selectedYear}...</span>
+            </div>
+          ) : yearlyError ? (
+            <div className="bg-red-50 border border-red-200 text-red-800 rounded-2xl p-6 text-center space-y-3 text-xs">
+              <AlertCircle size={24} className="mx-auto text-red-600" />
+              <p className="font-bold">{yearlyError}</p>
+              <button
+                type="button"
+                onClick={() => setYearReloadTick((t) => t + 1)}
+                className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white font-bold rounded-xl transition cursor-pointer"
+              >
+                ลองโหลดใหม่
+              </button>
+            </div>
           ) : (
             <>
               {/* สรุปยอดแยกช่องทางจ่าย (รายปี) */}
@@ -703,7 +812,7 @@ export default function PayrollSummaryReportModal({
                       </td>
                       {yearlyColTotals.map((val, idx) => (
                         <td key={idx} className="border border-gray-300 px-2.5 py-2.5 text-right font-mono">
-                          {val > 0 ? val.toLocaleString('en-US', { minimumFractionDigits: 0 }) : '-'}
+                          {val > 0 ? fmtCompact(val) : '-'}
                         </td>
                       ))}
                       <td className="border border-gray-300 px-3 py-2.5 text-right font-mono text-sm text-[#15803d]">

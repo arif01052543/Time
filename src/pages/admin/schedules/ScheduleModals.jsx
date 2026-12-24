@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { X, Layers, ArrowLeftRight, Check, Calendar } from 'lucide-react';
 import { supabase, setActiveShopId } from '../../../services/supabaseClient';
 import {
@@ -9,71 +9,128 @@ import {
   executeShiftTransferOrSwap
 } from './scheduleHelpers';
 
+const WEEKDAYS_MON_FIRST = ['จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์', 'อาทิตย์'];
+
+// users.off_day เก็บแบบไม่มีคำว่า "วัน" นำหน้า (เช่น "อังคาร" หรือ "ไม่มีวันหยุด")
+const normalizeOffDayShort = (val) => {
+  if (!val || val === 'ไม่มีวันหยุด' || val === 'ตามตารางกะ') return 'ไม่มีวันหยุด';
+  const clean = String(val).trim().replace(/^วัน/, '');
+  return WEEKDAYS_MON_FIRST.includes(clean) ? clean : 'ไม่มีวันหยุด';
+};
+
+const normalizeTimeHHmm = (val, fallback) => {
+  if (typeof val !== 'string' || !val.includes(':')) return fallback;
+  return val.trim().slice(0, 5);
+};
+
 export default function ScheduleModals({
-    selectedBranch,
-    summaryMonth,
-    setSummaryMonth,
-    todayStr,
-    employees,
-    shiftTemplates,
-    monthSchedules = [],
-    editingEmpMode,
-    setEditingEmpMode,
-    editingCell,
-    setEditingCell,
-    showBulkModal,
-    setShowBulkModal,
-    bulkInitialEmpId,
-    showAdminSwapModal,
-    setShowAdminSwapModal,
-    onReload
-  }) {
+  selectedBranch,
+  summaryMonth,
+  setSummaryMonth,
+  todayStr,
+  employees,
+  shiftTemplates,
+  monthSchedules = [],
+  editingEmpMode,
+  setEditingEmpMode,
+  editingCell,
+  setEditingCell,
+  showBulkModal,
+  setShowBulkModal,
+  bulkInitialEmpId,
+  showAdminSwapModal,
+  setShowAdminSwapModal,
+  onReload
+}) {
+  // ค่าตั้งต้นจากหน้า Settings ของสาขานี้
+  const branchDefaultStart = normalizeTimeHHmm(selectedBranch?.default_work_start, '16:00');
+  const branchDefaultEnd = normalizeTimeHHmm(selectedBranch?.default_work_end, '00:00');
+  const branchDefaultOffDayShort = normalizeOffDayShort(selectedBranch?.default_off_day);
+
   // 1. State สำหรับตั้งค่ากะคงที่/ไม่คงที่ รายคน
   const [empModeForm, setEmpModeForm] = useState({
     is_flexible_shift: false,
-    work_start: '16:00',
-    work_end: '00:00',
-    off_day: 'ไม่มีวันหยุด'
+    work_start: branchDefaultStart,
+    work_end: branchDefaultEnd,
+    off_day: branchDefaultOffDayShort
   });
   const [savingEmpMode, setSavingEmpMode] = useState(false);
+  const prevEditingEmpIdRef = useRef(null);
 
   useEffect(() => {
-    if (editingEmpMode) {
-      setEmpModeForm({
-        is_flexible_shift: Boolean(editingEmpMode.is_flexible_shift),
-        work_start: editingEmpMode.work_start || '16:00',
-        work_end: editingEmpMode.work_end || '00:00',
-        off_day: editingEmpMode.off_day && editingEmpMode.off_day !== 'ตามตารางกะ' ? editingEmpMode.off_day : 'ไม่มีวันหยุด'
-      });
+    if (!editingEmpMode) {
+      prevEditingEmpIdRef.current = null;
+      return;
     }
-  }, [editingEmpMode]);
+    if (prevEditingEmpIdRef.current === editingEmpMode.id) return;
+    prevEditingEmpIdRef.current = editingEmpMode.id;
+
+    const hasSavedOffDay =
+      editingEmpMode.off_day && editingEmpMode.off_day !== 'ตามตารางกะ';
+
+    setEmpModeForm({
+      is_flexible_shift: Boolean(editingEmpMode.is_flexible_shift),
+      work_start: normalizeTimeHHmm(editingEmpMode.work_start, branchDefaultStart),
+      work_end: normalizeTimeHHmm(editingEmpMode.work_end, branchDefaultEnd),
+      off_day: hasSavedOffDay
+        ? normalizeOffDayShort(editingEmpMode.off_day)
+        : branchDefaultOffDayShort
+    });
+  }, [editingEmpMode, branchDefaultStart, branchDefaultEnd, branchDefaultOffDayShort]);
 
   const handleSaveEmpMode = async (e) => {
     e.preventDefault();
-    if (!editingEmpMode) return;
+    if (!editingEmpMode || !selectedBranch?.id) return;
+
+    const cleanStart = normalizeTimeHHmm(empModeForm.work_start, branchDefaultStart);
+    const cleanEnd = normalizeTimeHHmm(empModeForm.work_end, branchDefaultEnd);
+    const shortOffDay = normalizeOffDayShort(empModeForm.off_day);
+
+    // กันกรณีเผลอล้างตารางกะโดยไม่ตั้งใจ (ล้างเฉพาะตอนสลับจากกะไม่คงที่ -> กะคงที่)
+    const switchingToFixed =
+      Boolean(editingEmpMode.is_flexible_shift) && !empModeForm.is_flexible_shift;
+    if (switchingToFixed) {
+      const empHasMonthSchedules = monthSchedules.some(
+        (s) => s.employee_id === editingEmpMode.id
+      );
+      if (empHasMonthSchedules) {
+        const confirmed = window.confirm(
+          `ต้องการเปลี่ยน "${editingEmpMode.name}" เป็นกะคงที่ (${cleanStart}-${cleanEnd} | หยุด: ${shortOffDay}) และล้างตารางกะรายวันของเดือน ${summaryMonth} หรือไม่?`
+        );
+        if (!confirmed) return;
+      }
+    }
+
     setSavingEmpMode(true);
+    setActiveShopId(selectedBranch.id);
     try {
       const payload = empModeForm.is_flexible_shift
         ? { is_flexible_shift: true, off_day: 'ตามตารางกะ' }
         : {
             is_flexible_shift: false,
-            work_start: empModeForm.work_start,
-            work_end: empModeForm.work_end,
-            off_day: empModeForm.off_day
+            work_start: cleanStart,
+            work_end: cleanEnd,
+            off_day: shortOffDay
           };
 
-      const { error } = await supabase.from('users').update(payload).eq('id', editingEmpMode.id);
+      const { error } = await supabase
+        .from('users')
+        .update(payload)
+        .eq('id', editingEmpMode.id)
+        .eq('shop_id', selectedBranch.id);
       if (error) throw error;
 
-      if (!empModeForm.is_flexible_shift) {
+      if (switchingToFixed) {
         const [y, m] = summaryMonth.split('-').map(Number);
         const lastDay = String(new Date(y, m, 0).getDate()).padStart(2, '0');
-        await supabase
+        const { error: delErr } = await supabase
           .from('employee_schedules')
           .delete()
+          .eq('shop_id', selectedBranch.id)
           .eq('employee_id', editingEmpMode.id)
           .gte('work_date', `${summaryMonth}-01`)
           .lte('work_date', `${summaryMonth}-${lastDay}`);
+        if (delErr) throw delErr;
       }
 
       setEditingEmpMode(null);
@@ -95,6 +152,7 @@ export default function ScheduleModals({
         const { error } = await supabase
           .from('employee_schedules')
           .delete()
+          .eq('shop_id', selectedBranch.id)
           .eq('employee_id', emp.id)
           .eq('work_date', dateStr);
         if (error) throw error;
@@ -125,8 +183,8 @@ export default function ScheduleModals({
             work_date: dateStr,
             shift_id: template.id,
             shift_name: template.shift_name,
-            start_time: template.start_time,
-            end_time: template.end_time,
+            start_time: normalizeTimeHHmm(template.start_time, null),
+            end_time: normalizeTimeHHmm(template.end_time, null),
             is_off_day: false,
             updated_at: new Date().toISOString()
           }, { onConflict: 'employee_id,work_date' });
@@ -151,6 +209,7 @@ export default function ScheduleModals({
     selected_dates: []
   });
   const [savingBulk, setSavingBulk] = useState(false);
+  const prevShowBulkRef = useRef(false);
 
   const activeBulkMonth = bulkMonth || summaryMonth;
   const [sumYear, sumMonthNum] = activeBulkMonth.split('-').map(Number);
@@ -167,8 +226,12 @@ export default function ScheduleModals({
   ];
   const monthLabel = `${thaiMonths[sumMonthNum - 1]} ${sumYear}`;
 
+  // รีเซ็ตฟอร์มเฉพาะจังหวะที่เปิด Modal ใหม่ (กันการอัปเดต avatar เบื้องหลังล้างวันที่เลือกไว้)
   useEffect(() => {
-    if (showBulkModal) {
+    const justOpened = showBulkModal && !prevShowBulkRef.current;
+    prevShowBulkRef.current = showBulkModal;
+
+    if (justOpened) {
       const defaultEmp =
         employees.find((e) => e.id === bulkInitialEmpId) ||
         employees.find((e) => e.is_flexible_shift) ||
@@ -182,7 +245,7 @@ export default function ScheduleModals({
         selected_dates: []
       });
     }
-  }, [showBulkModal, bulkInitialEmpId, employees, shiftTemplates, summaryMonth]);
+  }, [showBulkModal, bulkInitialEmpId, employees, shiftTemplates, summaryMonth, monthSchedules]);
 
   // โหลดตารางกะของเดือนที่เลือกเมื่อแอดมินเปลี่ยนเดือนล่วงหน้าใน Modal
   useEffect(() => {
@@ -196,6 +259,7 @@ export default function ScheduleModals({
     let isMounted = true;
     const fetchTargetMonthSchedules = async () => {
       setLoadingBulkMonth(true);
+      setActiveShopId(selectedBranch.id);
       try {
         const [y, m] = activeBulkMonth.split('-').map(Number);
         const lastDay = String(new Date(y, m, 0).getDate()).padStart(2, '0');
@@ -294,6 +358,7 @@ export default function ScheduleModals({
 
   const handleSaveBulkSchedule = async (e) => {
     e.preventDefault();
+    if (!selectedBranch?.id) return;
     if (!bulkForm.employee_id || !bulkForm.shift_value) {
       alert('กรุณาเลือกพนักงานและกะที่ต้องการ');
       return;
@@ -304,39 +369,50 @@ export default function ScheduleModals({
     }
 
     const targetEmp = employees.find((emp) => emp.id === bulkForm.employee_id);
-    if (targetEmp && !targetEmp.is_flexible_shift && bulkForm.shift_value !== 'DEFAULT') {
+    const needSwitchToFlexible =
+      targetEmp && !targetEmp.is_flexible_shift && bulkForm.shift_value !== 'DEFAULT';
+
+    if (needSwitchToFlexible) {
       const ok = window.confirm(
         `พนักงาน "${targetEmp.name}" ถูกตั้งไว้เป็น "กะคงที่" อยู่\nต้องการสลับโหมดคนนี้เป็น "กะไม่คงที่" และลงตารางกะนี้เลยหรือไม่?`
       );
       if (!ok) return;
-      await supabase
-        .from('users')
-        .update({ is_flexible_shift: true, off_day: 'ตามตารางกะ' })
-        .eq('id', targetEmp.id);
     }
 
     const dates = bulkForm.selected_dates;
     setSavingBulk(true);
+    setActiveShopId(selectedBranch.id);
     try {
+      if (needSwitchToFlexible) {
+        const { error: modeErr } = await supabase
+          .from('users')
+          .update({ is_flexible_shift: true, off_day: 'ตามตารางกะ' })
+          .eq('id', targetEmp.id)
+          .eq('shop_id', selectedBranch.id);
+        if (modeErr) throw modeErr;
+      }
+
       if (bulkForm.shift_value === 'DEFAULT') {
         const { error } = await supabase
           .from('employee_schedules')
           .delete()
+          .eq('shop_id', selectedBranch.id)
           .eq('employee_id', bulkForm.employee_id)
           .in('work_date', dates);
         if (error) throw error;
       } else {
         const isOff = bulkForm.shift_value === 'OFF';
         const template = shiftTemplates.find((s) => s.id === bulkForm.shift_value);
+        if (!isOff && !template) throw new Error('ไม่พบแม่แบบกะที่เลือก');
 
         const payloads = dates.map((d) => ({
           shop_id: selectedBranch.id,
           employee_id: bulkForm.employee_id,
           work_date: d,
-          shift_id: isOff ? null : template?.id || null,
-          shift_name: isOff ? 'วันหยุด' : template?.shift_name || 'กะงาน',
-          start_time: isOff ? null : template?.start_time || null,
-          end_time: isOff ? null : template?.end_time || null,
+          shift_id: isOff ? null : template.id,
+          shift_name: isOff ? 'วันหยุด' : template.shift_name,
+          start_time: isOff ? null : normalizeTimeHHmm(template.start_time, null),
+          end_time: isOff ? null : normalizeTimeHHmm(template.end_time, null),
           is_off_day: isOff,
           updated_at: new Date().toISOString()
         }));
@@ -370,9 +446,14 @@ export default function ScheduleModals({
     reason: 'เจ้าของร้านจัดการสลับ/โอนกะให้'
   });
   const [processingSwap, setProcessingSwap] = useState(false);
+  const prevShowSwapRef = useRef(false);
 
+  // รีเซ็ตฟอร์มเฉพาะจังหวะที่เปิด Modal ใหม่
   useEffect(() => {
-    if (showAdminSwapModal) {
+    const justOpened = showAdminSwapModal && !prevShowSwapRef.current;
+    prevShowSwapRef.current = showAdminSwapModal;
+
+    if (justOpened) {
       setSwapForm({
         transfer_type: 'transfer',
         requester_id: employees[0]?.id || '',
@@ -385,6 +466,7 @@ export default function ScheduleModals({
 
   const handleAdminDirectSwap = async (e) => {
     e.preventDefault();
+    if (!selectedBranch?.id) return;
     if (!swapForm.requester_id || !swapForm.target_employee_id) {
       alert('กรุณาเลือกพนักงานให้ครบทั้ง 2 คน');
       return;
@@ -396,6 +478,7 @@ export default function ScheduleModals({
 
     const targetDate = swapForm.source_date || todayStr;
     setProcessingSwap(true);
+    setActiveShopId(selectedBranch.id);
     try {
       await executeShiftTransferOrSwap({
         shopId: selectedBranch.id,
@@ -404,10 +487,12 @@ export default function ScheduleModals({
         requesterId: swapForm.requester_id,
         targetId: swapForm.target_employee_id,
         workDate: targetDate,
-        noteText: swapForm.reason
+        noteText: swapForm.reason,
+        defaultWorkStart: branchDefaultStart,
+        defaultWorkEnd: branchDefaultEnd
       });
 
-      await supabase.from('shift_transfers').insert([{
+      const { error: logErr } = await supabase.from('shift_transfers').insert([{
         shop_id: selectedBranch.id,
         requester_id: swapForm.requester_id,
         target_employee_id: swapForm.target_employee_id,
@@ -419,9 +504,19 @@ export default function ScheduleModals({
         reason: swapForm.reason
       }]);
 
-      alert('ดำเนินการโอน/สลับกะเรียบร้อยแล้ว!');
+      if (logErr) {
+        alert('โอน/สลับกะในตารางสำเร็จ แต่บันทึกประวัติคำขอไม่สำเร็จ: ' + logErr.message);
+      } else {
+        alert('ดำเนินการโอน/สลับกะเรียบร้อยแล้ว!');
+      }
+
       setShowAdminSwapModal(false);
-      onReload();
+      const targetMonth = targetDate.slice(0, 7);
+      if (setSummaryMonth && targetMonth !== summaryMonth) {
+        setSummaryMonth(targetMonth);
+      } else {
+        onReload();
+      }
     } catch (err) {
       alert('เกิดข้อผิดพลาด: ' + err.message);
     } finally {
@@ -503,16 +598,12 @@ export default function ScheduleModals({
                     <select
                       value={empModeForm.off_day}
                       onChange={(e) => setEmpModeForm({ ...empModeForm, off_day: e.target.value })}
-                      className="w-full max-w-full p-2.5 border rounded-xl bg-gray-50 font-bold box-border"
+                      className="w-full max-w-full p-2.5 border rounded-xl bg-gray-50 font-bold box-border cursor-pointer"
                     >
                       <option value="ไม่มีวันหยุด">ไม่มีวันหยุด</option>
-                      <option value="จันทร์">จันทร์</option>
-                      <option value="อังคาร">อังคาร</option>
-                      <option value="พุธ">พุธ</option>
-                      <option value="พฤหัสบดี">พฤหัสบดี</option>
-                      <option value="ศุกร์">ศุกร์</option>
-                      <option value="เสาร์">เสาร์</option>
-                      <option value="อาทิตย์">อาทิตย์</option>
+                      {WEEKDAYS_MON_FIRST.map((day) => (
+                        <option key={day} value={day}>{day}</option>
+                      ))}
                     </select>
                   </div>
                 </div>
@@ -567,7 +658,9 @@ export default function ScheduleModals({
                       <span className={`w-2.5 h-2.5 rounded-full ${pal.dotClass}`} />
                       <span>{st.shift_name}</span>
                     </span>
-                    <span className="font-mono text-xs">{st.start_time} - {st.end_time}</span>
+                    <span className="font-mono text-xs">
+                      {normalizeTimeHHmm(st.start_time, '')} - {normalizeTimeHHmm(st.end_time, '')}
+                    </span>
                   </button>
                 );
               })}
@@ -657,7 +750,7 @@ export default function ScheduleModals({
                   <option value="">-- เลือกกะ --</option>
                   {shiftTemplates.map((st) => (
                     <option key={st.id} value={st.id}>
-                      {st.shift_name} ({st.start_time}-{st.end_time})
+                      {st.shift_name} ({normalizeTimeHHmm(st.start_time, '')}-{normalizeTimeHHmm(st.end_time, '')})
                     </option>
                   ))}
                   <option value="OFF">⛔ วันหยุด</option>
@@ -721,7 +814,7 @@ export default function ScheduleModals({
                       // ดึงข้อมูลกะเดิมของพนักงานคนนี้ในวันนั้น
                       const existingRow = existingScheduleByDate[dateStr];
                       const existingCell = selectedBulkEmp
-                        ? getEffectiveCellData(selectedBulkEmp, dateStr, existingRow)
+                        ? getEffectiveCellData(selectedBulkEmp, dateStr, existingRow, branchDefaultStart)
                         : { status: 'empty', label: '+' };
                       const existingColor =
                         existingCell.status === 'work'

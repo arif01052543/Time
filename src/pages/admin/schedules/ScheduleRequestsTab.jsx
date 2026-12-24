@@ -1,7 +1,12 @@
 import React, { useState } from 'react';
 import { UserCheck, UserX, Calendar, ChevronLeft, ChevronRight } from 'lucide-react';
-import { supabase } from '../../../services/supabaseClient';
+import { supabase, setActiveShopId } from '../../../services/supabaseClient';
 import { executeShiftTransferOrSwap } from './scheduleHelpers';
+
+const normalizeTimeHHmm = (val, fallback) => {
+  if (typeof val !== 'string' || !val.includes(':')) return fallback;
+  return val.trim().slice(0, 5);
+};
 
 export default function ScheduleRequestsTab({
   selectedBranch,
@@ -13,17 +18,60 @@ export default function ScheduleRequestsTab({
   onReload
 }) {
   const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'pending' | 'approved' | 'rejected'
+  const [processingId, setProcessingId] = useState(null);
+
+  const branchDefaultStart = normalizeTimeHHmm(selectedBranch?.default_work_start, '16:00');
+  const branchDefaultEnd = normalizeTimeHHmm(selectedBranch?.default_work_end, '00:00');
 
   // เลื่อนเดือนก่อนหน้า / ถัดไป
   const handleShiftMonth = (offset) => {
+    if (!summaryMonth || !summaryMonth.includes('-')) return;
     const [y, m] = summaryMonth.split('-').map(Number);
+    if (!y || !m) return;
     const d = new Date(y, m - 1 + offset, 1);
     const nextMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
     setSummaryMonth(nextMonth);
   };
 
   const handleApproveRequest = async (req, isApprove) => {
+    if (!selectedBranch?.id || processingId || req.status !== 'pending') return;
+
+    if (isApprove) {
+      if (!req.requester_id || !req.target_employee_id || !req.source_date) {
+        alert('ข้อมูลคำขอไม่ครบถ้วน ไม่สามารถอนุมัติได้');
+        return;
+      }
+      if (req.requester_id === req.target_employee_id) {
+        alert('พนักงานผู้ขอและผู้รับโอนเป็นคนเดียวกัน ไม่สามารถอนุมัติได้');
+        return;
+      }
+    }
+
+    setProcessingId(req.id);
+    setActiveShopId(selectedBranch.id);
+    let scheduleUpdated = false;
+
     try {
+      // เช็กสถานะล่าสุดจากฐานข้อมูลก่อน กันกดอนุมัติ/ปฏิเสธซ้ำจากหลายเครื่อง
+      const { data: latestReq, error: checkErr } = await supabase
+        .from('shift_transfers')
+        .select('status')
+        .eq('id', req.id)
+        .eq('shop_id', selectedBranch.id)
+        .maybeSingle();
+      if (checkErr) throw checkErr;
+
+      if (!latestReq) {
+        alert('ไม่พบคำขอนี้ในระบบแล้ว');
+        onReload();
+        return;
+      }
+      if (latestReq.status !== 'pending') {
+        alert('คำขอนี้ถูกดำเนินการไปแล้ว ระบบกำลังรีเฟรชข้อมูลล่าสุด');
+        onReload();
+        return;
+      }
+
       if (isApprove) {
         await executeShiftTransferOrSwap({
           shopId: selectedBranch.id,
@@ -32,20 +80,34 @@ export default function ScheduleRequestsTab({
           requesterId: req.requester_id,
           targetId: req.target_employee_id,
           workDate: req.source_date,
-          noteText: req.reason
+          noteText: req.reason,
+          defaultWorkStart: branchDefaultStart,
+          defaultWorkEnd: branchDefaultEnd
         });
+        scheduleUpdated = true;
       }
 
       const { error } = await supabase
         .from('shift_transfers')
         .update({ status: isApprove ? 'approved' : 'rejected' })
-        .eq('id', req.id);
-      if (error) throw error;
+        .eq('id', req.id)
+        .eq('shop_id', selectedBranch.id);
+
+      if (error) {
+        if (scheduleUpdated) {
+          alert('อัปเดตตารางกะแล้ว แต่บันทึกสถานะคำขอไม่สำเร็จ: ' + error.message);
+          onReload();
+          return;
+        }
+        throw error;
+      }
 
       alert(isApprove ? 'อนุมัติคำขอและอัปเดตตารางกะแล้ว!' : 'ปฏิเสธคำขอเรียบร้อย');
       onReload();
     } catch (err) {
       alert('ดำเนินการไม่สำเร็จ: ' + err.message);
+    } finally {
+      setProcessingId(null);
     }
   };
 
@@ -85,7 +147,9 @@ export default function ScheduleRequestsTab({
             <input
               type="month"
               value={summaryMonth}
-              onChange={(e) => setSummaryMonth(e.target.value)}
+              onChange={(e) => {
+                if (e.target.value) setSummaryMonth(e.target.value);
+              }}
               className="flex-1 sm:w-44 font-bold text-xs sm:text-sm text-gray-800 bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 focus:outline-none focus:border-emerald-600 box-border text-center appearance-none"
             />
             <button
@@ -163,6 +227,8 @@ export default function ScheduleRequestsTab({
             const reqEmp = employees.find((e) => e.id === req.requester_id);
             const targetEmp = employees.find((e) => e.id === req.target_employee_id);
             const isPending = req.status === 'pending';
+            const isThisProcessing = processingId === req.id;
+
             return (
               <div
                 key={req.id}
@@ -214,18 +280,22 @@ export default function ScheduleRequestsTab({
                 {isPending && (
                   <div className="grid grid-cols-2 gap-2 pt-2 border-t border-gray-100">
                     <button
+                      type="button"
+                      disabled={Boolean(processingId)}
                       onClick={() => handleApproveRequest(req, false)}
-                      className="py-2.5 bg-red-50 hover:bg-red-100 text-red-600 font-bold rounded-xl text-xs sm:text-sm flex items-center justify-center space-x-1 cursor-pointer transition"
+                      className="py-2.5 bg-red-50 hover:bg-red-100 disabled:opacity-60 disabled:cursor-not-allowed text-red-600 font-bold rounded-xl text-xs sm:text-sm flex items-center justify-center space-x-1 cursor-pointer transition"
                     >
                       <UserX size={15} />
-                      <span>ปฏิเสธ</span>
+                      <span>{isThisProcessing ? 'กำลังดำเนินการ...' : 'ปฏิเสธ'}</span>
                     </button>
                     <button
+                      type="button"
+                      disabled={Boolean(processingId)}
                       onClick={() => handleApproveRequest(req, true)}
-                      className="py-2.5 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center justify-center space-x-1 cursor-pointer transition"
+                      className="py-2.5 bg-[#15803d] hover:bg-emerald-800 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold rounded-xl text-xs sm:text-sm flex items-center justify-center space-x-1 cursor-pointer transition"
                     >
                       <UserCheck size={15} />
-                      <span>อนุมัติ & อัปเดตกะ</span>
+                      <span>{isThisProcessing ? 'กำลังดำเนินการ...' : 'อนุมัติ & อัปเดตกะ'}</span>
                     </button>
                   </div>
                 )}

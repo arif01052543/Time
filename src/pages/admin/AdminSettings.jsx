@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { supabase, setActiveShopId } from '../../services/supabaseClient';
+import { supabase, setActiveShopId, getSessionToken } from '../../services/supabaseClient';
 import {
   ArrowLeft, Store, Clock, MapPin, Search,
   Locate, Save, CheckCircle2, RotateCcw,
@@ -56,6 +56,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
 
   // State บัญชีผู้ดูแลระบบ
   const [adminUsername, setAdminUsername] = useState('');
+  const [currentPin, setCurrentPin] = useState('');
   const [newPin, setNewPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
   const [accountError, setAccountError] = useState('');
@@ -81,10 +82,13 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
       setActiveShopId(selectedBranch.id);
     }
     fetchShopSettings();
+  }, [selectedBranch?.id]);
+
+  useEffect(() => {
     if (currentUser) {
       setAdminUsername(currentUser.name || currentUser.id_card_last4 || '');
     }
-  }, [selectedBranch?.id, currentUser]);
+  }, [currentUser?.id, currentUser?.name, currentUser?.id_card_last4]);
 
   const fetchShopSettings = async () => {
     setLoading(true);
@@ -152,13 +156,19 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
       } else {
         alert('ไม่พบสถานที่ที่ค้นหา โปรดระบุชื่อให้ชัดเจนขึ้น');
       }
-    } catch (err) {
+    } catch {
       alert('เกิดข้อผิดพลาดในการค้นหาพิกัด');
     }
   };
 
   // บันทึกการตั้งค่าสาขาลง Supabase + ซิงก์เวลากะคงที่ให้พนักงาน
   const handleSaveSettings = async () => {
+    const shopId = selectedBranch?.id;
+    if (!shopId) {
+      alert('ไม่พบรหัสสาขา ไม่สามารถบันทึกการตั้งค่าได้');
+      return;
+    }
+
     setSaving(true);
     try {
       const cleanStart = normalizeTimeHHmm(workStart, '16:00');
@@ -177,27 +187,25 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
         require_checkin_photo: requireCheckinPhoto
       };
 
-      const shopId = selectedBranch?.id;
-      if (shopId) {
-        setActiveShopId(shopId);
-        const { error } = await supabase
-          .from('shops')
-          .update(payload)
-          .eq('id', shopId);
-        if (error) throw error;
+      setActiveShopId(shopId);
+      const { error } = await supabase
+        .from('shops')
+        .update(payload)
+        .eq('id', shopId);
+      if (error) throw error;
 
-        // ซิงก์เวลาทำงานมาตรฐานให้พนักงานโหมด "กะคงที่" ในร้านด้วย (users.off_day เก็บแบบไม่มีคำว่า "วัน")
-        await supabase
-          .from('users')
-          .update({
-            work_start: cleanStart,
-            work_end: cleanEnd,
-            off_day: shortOffDay
-          })
-          .eq('shop_id', shopId)
-          .eq('role', 'employee')
-          .eq('is_flexible_shift', false);
-      }
+      // ซิงก์เวลาทำงานมาตรฐานให้พนักงานโหมด "กะคงที่" ในร้านด้วย (users.off_day เก็บแบบไม่มีคำว่า "วัน")
+      const { error: syncError } = await supabase
+        .from('users')
+        .update({
+          work_start: cleanStart,
+          work_end: cleanEnd,
+          off_day: shortOffDay
+        })
+        .eq('shop_id', shopId)
+        .eq('role', 'employee')
+        .eq('is_flexible_shift', false);
+      if (syncError) throw syncError;
 
       setWorkStart(cleanStart);
       setWorkEnd(cleanEnd);
@@ -224,13 +232,14 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
     e.preventDefault();
     setAccountError('');
 
-    const userId = currentUser?.id || currentUser?.user_id || selectedBranch?.owner_id;
-    if (!userId) {
-      setAccountError('ไม่พบ ID ผู้ใช้งาน ไม่สามารถอัปเดตบัญชีได้');
+    const token = getSessionToken('admin');
+    if (!token) {
+      setAccountError('เซสชันหมดอายุ กรุณาออกจากระบบและเข้าสู่ระบบใหม่อีกครั้ง');
       return;
     }
 
     const cleanUsername = adminUsername.trim();
+    const cleanCurrentPin = currentPin.trim();
     const cleanNewPin = newPin.trim();
 
     if (!cleanUsername) {
@@ -239,6 +248,11 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
     }
 
     if (cleanNewPin) {
+      if (!cleanCurrentPin) {
+        setAccountError('กรุณากรอกรหัสผ่านปัจจุบันเพื่อยืนยันการเปลี่ยนรหัสผ่าน');
+        return;
+      }
+
       const hasLetter = /[a-zA-Z]/.test(cleanNewPin);
       const hasNumber = /[0-9]/.test(cleanNewPin);
       if (cleanNewPin.length < 6 || !hasLetter || !hasNumber) {
@@ -253,24 +267,29 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
     }
 
     setSavingAccount(true);
-    setActiveShopId('');
     try {
-      const updatePayload = {
-        name: cleanUsername,
-        id_card_last4: cleanUsername,
-      };
-
-      if (cleanNewPin) {
-        updatePayload.pin_code = cleanNewPin;
-      }
-
-      const { error } = await supabase
-        .from('users')
-        .update(updatePayload)
-        .eq('id', userId);
+      const { error } = await supabase.rpc('update_admin_account', {
+        p_session_token: token,
+        p_new_username: cleanUsername,
+        p_current_pin: cleanNewPin ? cleanCurrentPin : null,
+        p_new_pin: cleanNewPin || null
+      });
 
       if (error) throw error;
 
+      // อัปเดตเฉพาะชื่อผู้ใช้ที่จำไว้ในเครื่อง (ไม่เก็บรหัสผ่านจริง)
+      try {
+        const savedRaw = localStorage.getItem('timetrack_admin_remember_creds');
+        if (savedRaw) {
+          localStorage.setItem(
+            'timetrack_admin_remember_creds',
+            JSON.stringify({ username: cleanUsername })
+          );
+        }
+      } catch {}
+
+      setAdminUsername(cleanUsername);
+      setCurrentPin('');
       setNewPin('');
       setConfirmPin('');
 
@@ -278,15 +297,12 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
         show: true,
         title: 'บันทึกสำเร็จ!',
         message: cleanNewPin
-          ? 'อัปเดตชื่อผู้ใช้งานและรหัสผ่านใหม่เรียบร้อยแล้ว (ใช้ข้อมูลใหม่นี้ในครั้งถัดไป)'
+          ? 'อัปเดตชื่อผู้ใช้งานและรหัสผ่านใหม่เรียบร้อยแล้ว (อุปกรณ์อื่นจะต้องเข้าสู่ระบบใหม่)'
           : 'อัปเดตชื่อผู้ใช้งานเรียบร้อยแล้ว'
       });
     } catch (err) {
-      setAccountError('เกิดข้อผิดพลาดในการอัปเดตบัญชี: ' + err.message);
+      setAccountError(err?.message || 'เกิดข้อผิดพลาดในการอัปเดตบัญชี');
     } finally {
-      if (selectedBranch?.id) {
-        setActiveShopId(selectedBranch.id);
-      }
       setSavingAccount(false);
     }
   };
@@ -295,6 +311,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
     setResetTargets((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
+  const hasNewPin = Boolean(newPin.trim());
   const selectedTargetCount = Object.values(resetTargets).filter(Boolean).length;
   const canExecuteReset =
     selectedBranch?.id &&
@@ -467,6 +484,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
         <div className="bg-[#15803d] px-4 py-4 sm:px-6 sm:py-5 lg:px-8 text-white rounded-b-[28px] sm:rounded-b-[36px] shadow-md sticky top-0 z-20 w-full">
           <div className="w-full max-w-7xl mx-auto flex items-center space-x-3 text-left">
             <button
+              type="button"
               onClick={onBack}
               className="w-10 h-10 bg-white/15 hover:bg-white/25 rounded-2xl flex items-center justify-center transition backdrop-blur-sm cursor-pointer shrink-0"
             >
@@ -719,7 +737,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
               </div>
 
               {accountError && (
-                <div className="p-3 bg-red-50 border border-red-200 text-red-600 rounded-2xl text-xs sm:text-sm font-semibold flex items-center space-x-1.5">
+                <div className="p-3 bg-red-50 border border-red-200 text-red-600 rounded-2xl text-xs sm:text-sm font-semibold flex items-center space-x-1.5 break-words">
                   <AlertCircle size={16} className="shrink-0" />
                   <span>{accountError}</span>
                 </div>
@@ -732,6 +750,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
                     <User size={17} className="absolute left-3.5 text-gray-400 pointer-events-none" />
                     <input
                       type="text"
+                      autoComplete="username"
                       value={adminUsername}
                       onChange={(e) => setAdminUsername(e.target.value)}
                       placeholder="เช่น admin หรือ admin_shop1"
@@ -747,21 +766,48 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
                     <Lock size={17} className="absolute left-3.5 text-gray-400 pointer-events-none" />
                     <input
                       type="password"
+                      autoComplete="new-password"
                       value={newPin}
-                      onChange={(e) => setNewPin(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setNewPin(val);
+                        if (!val.trim()) {
+                          setCurrentPin('');
+                          setConfirmPin('');
+                        }
+                      }}
                       placeholder="(เว้นว่างหากไม่เปลี่ยน)"
                       className="w-full min-w-0 max-w-full box-border block pl-10 pr-3 py-3 border border-gray-200 rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm font-mono font-bold"
                     />
                   </div>
                 </div>
 
-                {newPin && (
+                {hasNewPin && (
+                  <div className="w-full min-w-0">
+                    <label className="text-xs sm:text-sm font-bold text-gray-700 block mb-1">รหัสผ่านปัจจุบัน (เพื่อยืนยัน)</label>
+                    <div className="relative flex items-center">
+                      <Lock size={17} className="absolute left-3.5 text-gray-400 pointer-events-none" />
+                      <input
+                        type="password"
+                        autoComplete="current-password"
+                        value={currentPin}
+                        onChange={(e) => setCurrentPin(e.target.value)}
+                        placeholder="กรอกรหัสผ่านเดิม"
+                        className="w-full min-w-0 max-w-full box-border block pl-10 pr-3 py-3 border border-gray-200 rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm font-mono font-bold"
+                        required
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {hasNewPin && (
                   <div className="w-full min-w-0">
                     <label className="text-xs sm:text-sm font-bold text-gray-700 block mb-1">ยืนยันรหัสผ่านใหม่</label>
                     <div className="relative flex items-center">
                       <Key size={17} className="absolute left-3.5 text-gray-400 pointer-events-none" />
                       <input
                         type="password"
+                        autoComplete="new-password"
                         value={confirmPin}
                         onChange={(e) => setConfirmPin(e.target.value)}
                         placeholder="พิมพ์รหัสผ่านใหม่อีกครั้ง"
@@ -933,6 +979,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
       {/* BOTTOM NAVIGATION BAR */}
       <div className="fixed bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-md bg-white/95 backdrop-blur-md rounded-[28px] shadow-xl border border-gray-100 p-1.5 flex justify-around items-center z-30">
         <button
+          type="button"
           onClick={() => onTabChange ? onTabChange('home') : onBack()}
           className="flex flex-col items-center py-1.5 px-3 rounded-2xl transition text-gray-400 hover:text-gray-600 cursor-pointer"
         >
@@ -941,6 +988,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
         </button>
 
         <button
+          type="button"
           onClick={() => onTabChange ? onTabChange('employees') : onBack()}
           className="flex flex-col items-center py-1.5 px-3 rounded-2xl transition text-gray-400 hover:text-gray-600 cursor-pointer"
         >
@@ -949,6 +997,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
         </button>
 
         <button
+          type="button"
           onClick={() => onTabChange ? onTabChange('payroll') : onBack()}
           className="flex flex-col items-center py-1.5 px-3 rounded-2xl transition text-gray-400 hover:text-gray-600 cursor-pointer"
         >
@@ -957,6 +1006,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
         </button>
 
         <button
+          type="button"
           className="flex flex-col items-center py-1.5 px-3 rounded-2xl transition bg-emerald-50 text-[#15803d] font-bold cursor-pointer"
         >
           <Settings size={20} className="text-[#15803d]" />

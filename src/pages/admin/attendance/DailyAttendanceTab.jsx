@@ -2,7 +2,22 @@ import React from 'react';
 import {
   CheckCircle2, Clock, UserX, Camera, Edit3, Trash2, Plus
 } from 'lucide-react';
-import { formatTime, formatThaiDate } from './attendanceHelpers';
+import { formatTime, formatThaiDate, getLocalTodayStr } from './attendanceHelpers';
+
+const formatHHmm = (val) => {
+  if (typeof val !== 'string' || !val.includes(':')) return '--:--';
+  return val.trim().slice(0, 5);
+};
+
+const getLocalDateFromIso = (isoStr) => {
+  if (!isoStr) return '';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
 
 export default function DailyAttendanceTab({
   loading,
@@ -17,35 +32,49 @@ export default function DailyAttendanceTab({
   onOpenCreate,
   onSelectDelete
 }) {
+  const todayStr = getLocalTodayStr();
+  const isPastDate = Boolean(selectedDate && selectedDate < todayStr);
+  const isFutureDate = Boolean(selectedDate && selectedDate > todayStr);
+  const isToday = isTodaySelected ?? selectedDate === todayStr;
+
+  const absentTabLabel = isPastDate ? 'ขาดงาน' : isFutureDate ? 'รอถึงวัน' : 'ยังไม่เข้า';
+  const absentBadgeLabel = isPastDate
+    ? 'ขาดงาน'
+    : isFutureDate
+      ? 'ยังไม่ถึงวัน'
+      : isToday
+        ? 'ยังไม่ลงเวลา'
+        : 'ขาดงาน';
+
   const filterTabs = [
     {
       key: 'all',
       label: 'ทั้งหมด',
-      count: counts.all,
+      count: counts?.all ?? 0,
       activeClass: 'bg-emerald-50 text-[#15803d] border border-emerald-200/60'
     },
     {
       key: 'present',
       label: 'ปกติ',
-      count: counts.present,
+      count: counts?.present ?? 0,
       activeClass: 'bg-emerald-100 text-emerald-800 border border-emerald-300/60'
     },
     {
       key: 'late',
       label: 'สาย',
-      count: counts.late,
+      count: counts?.late ?? 0,
       activeClass: 'bg-orange-100 text-orange-800 border border-orange-300/60'
     },
     {
       key: 'on_leave',
       label: 'ลา/หยุด',
-      count: counts.onLeave,
+      count: counts?.onLeave ?? 0,
       activeClass: 'bg-purple-100 text-purple-800 border border-purple-300/60'
     },
     {
       key: 'absent',
-      label: 'ยังไม่เข้า',
-      count: counts.absent,
+      label: absentTabLabel,
+      count: counts?.absent ?? 0,
       activeClass: 'bg-gray-200 text-gray-700 border border-gray-300/60'
     }
   ];
@@ -85,6 +114,12 @@ export default function DailyAttendanceTab({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 sm:gap-4">
             {filteredEmployees.map((emp) => {
               const displayName = emp.name || 'ไม่ระบุชื่อ';
+              const checkOutDateStr = getLocalDateFromIso(emp.checkOutTime);
+              const isOvernightOut = Boolean(
+                checkOutDateStr && selectedDate && checkOutDateStr > selectedDate
+              );
+              const isMissingCheckOut = Boolean(emp.checkInTime && !emp.checkOutTime);
+
               return (
                 <div
                   key={emp.id}
@@ -113,11 +148,13 @@ export default function DailyAttendanceTab({
                           {emp.position || 'พนักงาน'} •{' '}
                           {emp.isOffToday
                             ? emp.shiftName
-                            : `${emp.shiftName} (${emp.effectiveStart}–${emp.effectiveEnd} น.)`}
+                            : `${emp.shiftName} (${formatHHmm(emp.effectiveStart)}–${formatHHmm(emp.effectiveEnd)} น.)`}
                         </p>
 
-                        {/* ป้ายสถานะ + ป้ายแก้ไขโดยแอดมิน */}
-                        {(emp.attendanceStatus !== 'on_leave' || emp.entry?.edited_by_admin) && (
+                        {/* ป้ายสถานะ + ป้ายมาทำวันหยุด + ป้ายแก้ไขโดยแอดมิน */}
+                        {(emp.attendanceStatus !== 'on_leave' ||
+                          emp.entry?.edited_by_admin ||
+                          (emp.isOffToday && emp.entry)) && (
                           <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                             {emp.attendanceStatus === 'present' && (
                               <span className="px-2 py-0.5 bg-emerald-50 text-emerald-700 font-bold text-[10px] sm:text-xs rounded-lg border border-emerald-200/70 inline-flex items-center space-x-1 whitespace-nowrap">
@@ -134,7 +171,12 @@ export default function DailyAttendanceTab({
                             {emp.attendanceStatus === 'absent' && (
                               <span className="px-2 py-0.5 bg-gray-100 text-gray-500 font-bold text-[10px] sm:text-xs rounded-lg border border-gray-200 inline-flex items-center space-x-1 whitespace-nowrap">
                                 <UserX size={12} />
-                                <span>{isTodaySelected ? 'ยังไม่ลงเวลา' : 'ขาดงาน'}</span>
+                                <span>{absentBadgeLabel}</span>
+                              </span>
+                            )}
+                            {emp.isOffToday && emp.entry && (
+                              <span className="px-2 py-0.5 bg-purple-50 text-purple-700 border border-purple-200 rounded-lg text-[10px] font-bold whitespace-nowrap">
+                                มาทำวันหยุด
                               </span>
                             )}
                             {emp.entry?.edited_by_admin && (
@@ -205,8 +247,8 @@ export default function DailyAttendanceTab({
                       <span className="font-semibold text-purple-700 shrink-0">
                         สถานะ: {emp.isOffToday ? 'วันหยุด' : 'อนุมัติวันลาแล้ว'}
                       </span>
-                      <span className="font-bold font-mono text-right break-words">
-                        {emp.leaveReason}
+                      <span className="font-bold text-right break-words">
+                        {emp.leaveReason || '-'}
                       </span>
                     </div>
                   ) : (
@@ -249,13 +291,24 @@ export default function DailyAttendanceTab({
                             <span className="text-[10px] sm:text-xs text-gray-400 font-medium block">
                               เวลาออกงาน
                             </span>
-                            <span
-                              className={`font-bold font-mono ${
-                                emp.checkOutTime ? 'text-gray-800' : 'text-gray-300'
-                              }`}
-                            >
-                              {emp.checkOutTime ? `${formatTime(emp.checkOutTime)} น.` : '--:--'}
-                            </span>
+                            {emp.checkOutTime ? (
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="font-bold font-mono text-gray-800">
+                                  {formatTime(emp.checkOutTime)} น.
+                                </span>
+                                {isOvernightOut && (
+                                  <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                    +1 วัน
+                                  </span>
+                                )}
+                              </div>
+                            ) : isMissingCheckOut ? (
+                              <span className="text-[11px] sm:text-xs font-semibold text-amber-600">
+                                {isPastDate ? 'ลืมลงเวลาออก' : 'ยังไม่ลงเวลาออก'}
+                              </span>
+                            ) : (
+                              <span className="font-bold font-mono text-gray-300">--:--</span>
+                            )}
                           </div>
 
                           {emp.checkOutPhoto && (
@@ -265,7 +318,7 @@ export default function DailyAttendanceTab({
                                 onPreviewPhoto({
                                   url: emp.checkOutPhoto,
                                   title: `รูปออกงาน • ${displayName}`,
-                                  subtitle: `${formatThaiDate(selectedDate)} • เวลา ${formatTime(emp.checkOutTime)} น.`
+                                  subtitle: `${formatThaiDate(checkOutDateStr || selectedDate)} • เวลา ${formatTime(emp.checkOutTime)} น.`
                                 })
                               }
                               className="inline-flex items-center space-x-1.5 px-2.5 py-1 bg-orange-100 hover:bg-orange-200 text-orange-700 font-bold rounded-lg text-[10px] sm:text-xs w-fit transition cursor-pointer"

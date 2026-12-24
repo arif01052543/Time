@@ -1,9 +1,35 @@
 import React, { useState, useEffect } from 'react';
 import { Store, Users, User, Lock, LogIn, ShieldCheck, Eye, EyeOff, Check } from 'lucide-react';
-import { supabase, setActiveShopId } from '../../services/supabaseClient';
+import {
+  supabase,
+  setActiveShopId,
+  setSessionToken,
+  getSessionToken,
+  clearSessionToken
+} from '../../services/supabaseClient';
 
 const STORAGE_REMEMBER_KEY = 'timetrack_admin_remember_creds';
-const STORAGE_AUTO_LOGIN_KEY = 'timetrack_admin_auto_login';
+const STORAGE_LEGACY_AUTO_LOGIN_KEY = 'timetrack_admin_auto_login';
+
+const safeGetStorage = (key) => {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+};
+
+const safeSetStorage = (key, value) => {
+  try {
+    if (typeof window !== 'undefined') window.localStorage.setItem(key, value);
+  } catch {}
+};
+
+const safeRemoveStorage = (key) => {
+  try {
+    if (typeof window !== 'undefined') window.localStorage.removeItem(key);
+  } catch {}
+};
 
 export default function AdminLogin({ onLoginSuccess, onSwitchToEmployee }) {
   const [username, setUsername] = useState('');
@@ -14,133 +40,121 @@ export default function AdminLogin({ onLoginSuccess, onSwitchToEmployee }) {
   const [autoChecking, setAutoChecking] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
-  // ตรวจสอบข้อมูลที่บันทึกไว้เมื่อเปิดหน้า Login
   useEffect(() => {
-    setActiveShopId(''); // เคลียร์รหัสร้านค้างในเครื่องก่อนตรวจสอบเสมอ
+    let isCancelled = false;
+    setActiveShopId('');
 
     const initRememberedSession = async () => {
       try {
-        // 1. โหลดชื่อผู้ใช้/รหัสผ่านที่เคยจำไว้มาใส่ในช่องกรอก
-        const savedCredsRaw = localStorage.getItem(STORAGE_REMEMBER_KEY);
+        // 1. โหลดเฉพาะชื่อผู้ใช้ที่เคยจำไว้ (และล้างรหัสผ่านเก่าแบบ plaintext ออกหากยังมีค้าง)
+        const savedCredsRaw = safeGetStorage(STORAGE_REMEMBER_KEY);
         if (savedCredsRaw) {
-          const parsed = JSON.parse(savedCredsRaw);
-          if (parsed?.username) setUsername(parsed.username);
-          if (parsed?.password) setPassword(parsed.password);
-          setRememberMe(true);
-        }
-
-        // 2. ตรวจสอบว่าเปิดโหมด "เข้าสู่ระบบอัตโนมัติ" ค้างไว้หรือไม่
-        const autoLoginUserId = localStorage.getItem(STORAGE_AUTO_LOGIN_KEY);
-        if (autoLoginUserId) {
-          const { data: userData, error: userError } = await supabase
-            .from('users')
-            .select('*')
-            .eq('id', autoLoginUserId)
-            .in('role', ['admin', 'owner'])
-            .maybeSingle();
-
-          if (!userError && userData) {
-            if (userData.shop_id) {
-              setActiveShopId(userData.shop_id);
+          try {
+            const parsed = JSON.parse(savedCredsRaw);
+            if (parsed?.username && !isCancelled) {
+              setUsername(String(parsed.username));
+              setRememberMe(true);
             }
-
-            let shopData = null;
-            if (userData.shop_id) {
-              const { data: sData } = await supabase
-                .from('shops')
-                .select('*')
-                .eq('id', userData.shop_id)
-                .maybeSingle();
-              shopData = sData || null;
+            if (parsed && 'password' in parsed) {
+              if (parsed.username) {
+                safeSetStorage(
+                  STORAGE_REMEMBER_KEY,
+                  JSON.stringify({ username: String(parsed.username) })
+                );
+              } else {
+                safeRemoveStorage(STORAGE_REMEMBER_KEY);
+              }
             }
-
-            onLoginSuccess({
-              ...userData,
-              shops: shopData
-            });
-            return;
-          } else {
-            // หากไม่พบบัญชีหรือถูกเปลี่ยนสิทธิ์ ให้ล้าง Auto-login ออก
-            localStorage.removeItem(STORAGE_AUTO_LOGIN_KEY);
+          } catch {
+            safeRemoveStorage(STORAGE_REMEMBER_KEY);
           }
         }
+
+        // 2. ล้าง key auto-login แบบเก่าที่ใช้ UUID ล้วนทิ้ง (ไม่ให้ auto-login ข้ามรหัสผ่าน)
+        safeRemoveStorage(STORAGE_LEGACY_AUTO_LOGIN_KEY);
+
+        // 3. ตรวจ Session Token ฝั่งฐานข้อมูล
+        const token = getSessionToken('admin');
+        if (!token) return;
+
+        const { data, error } = await supabase.rpc('resume_session', {
+          p_session_token: token,
+          p_expected_type: 'admin'
+        });
+
+        if (isCancelled) return;
+
+        if (!error && data?.ok && data?.user) {
+          onLoginSuccess({
+            ...data.user,
+            shops: data.shop || null
+          });
+          return;
+        }
+
+        clearSessionToken('admin');
       } catch (err) {
         console.warn('Auto login check skipped:', err);
-        localStorage.removeItem(STORAGE_AUTO_LOGIN_KEY);
+        clearSessionToken('admin');
       } finally {
-        setAutoChecking(false);
+        if (!isCancelled) setAutoChecking(false);
       }
     };
 
     initRememberedSession();
+    return () => {
+      isCancelled = true;
+    };
   }, []);
 
   const handleAdminLogin = async (e) => {
     e.preventDefault();
+    if (loading) return;
+
+    const cleanUsername = username.trim();
+    const cleanPassword = password.trim();
+    if (!cleanUsername || !cleanPassword) {
+      setErrorMsg('กรุณากรอกชื่อผู้ใช้งานและรหัสผ่าน');
+      return;
+    }
+
     setLoading(true);
     setErrorMsg('');
     setActiveShopId('');
 
     try {
-      const cleanUsername = username.trim();
-      const cleanPassword = password.trim();
+      const { data, error } = await supabase.rpc('login_admin', {
+        p_username: cleanUsername,
+        p_password: cleanPassword,
+        p_remember: rememberMe
+      });
 
-      const { data: userData, error: userError } = await supabase
-        .from('users')
-        .select('*')
-        .ilike('name', cleanUsername)
-        .eq('pin_code', cleanPassword)
-        .in('role', ['admin', 'owner'])
-        .maybeSingle();
-
-      if (userError) {
-        throw new Error(`[Database Error] ${userError.message}`);
+      if (error) {
+        throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูลได้ กรุณาลองใหม่อีกครั้ง');
       }
 
-      if (!userData) {
-        setErrorMsg('ไม่พบบัญชีผู้ใช้ หรือรหัสผ่านไม่ถูกต้อง');
-        setLoading(false);
+      if (!data?.ok || !data?.user || !data?.session_token) {
+        setErrorMsg(data?.error || 'ไม่พบบัญชีผู้ใช้ หรือรหัสผ่านไม่ถูกต้อง');
         return;
       }
 
-      // บันทึกหรือล้างค่า "จดจำการเข้าสู่ระบบ"
+      setSessionToken('admin', data.session_token, rememberMe);
+      safeRemoveStorage(STORAGE_LEGACY_AUTO_LOGIN_KEY);
+
+      // บันทึกเฉพาะชื่อผู้ใช้ (ไม่เก็บรหัสผ่านจริงไว้ในเครื่อง)
       if (rememberMe) {
-        localStorage.setItem(
-          STORAGE_REMEMBER_KEY,
-          JSON.stringify({ username: cleanUsername, password: cleanPassword })
-        );
-        localStorage.setItem(STORAGE_AUTO_LOGIN_KEY, String(userData.id));
+        safeSetStorage(STORAGE_REMEMBER_KEY, JSON.stringify({ username: cleanUsername }));
       } else {
-        localStorage.removeItem(STORAGE_REMEMBER_KEY);
-        localStorage.removeItem(STORAGE_AUTO_LOGIN_KEY);
-      }
-
-      if (userData.shop_id) {
-        setActiveShopId(userData.shop_id);
-      }
-
-      let shopData = null;
-      if (userData.shop_id) {
-        const { data: sData, error: sError } = await supabase
-          .from('shops')
-          .select('*')
-          .eq('id', userData.shop_id)
-          .maybeSingle();
-
-        if (sError) {
-          console.warn('Shop query error:', sError.message);
-        } else {
-          shopData = sData;
-        }
+        safeRemoveStorage(STORAGE_REMEMBER_KEY);
       }
 
       onLoginSuccess({
-        ...userData,
-        shops: shopData
+        ...data.user,
+        shops: data.shop || null
       });
     } catch (err) {
       console.error('Login Process Exception:', err);
-      setErrorMsg(err.message || 'เกิดข้อผิดพลาดในการเชื่อมต่อระบบ');
+      setErrorMsg(err?.message || 'เกิดข้อผิดพลาดในการเชื่อมต่อระบบ');
     } finally {
       setLoading(false);
     }
@@ -160,11 +174,8 @@ export default function AdminLogin({ onLoginSuccess, onSwitchToEmployee }) {
 
   return (
     <div className="min-h-screen w-full bg-stone-100 flex flex-col justify-between overflow-x-hidden">
-      
       {/* Header แบนเนอร์สีเขียวเข้มลึก */}
       <div className="bg-emerald-950 w-full pt-4 pb-12 sm:pt-6 sm:pb-14 px-4 sm:px-8 text-center text-white rounded-b-3xl sm:rounded-b-4xl shadow-lg shrink-0 flex flex-col items-center">
-        
-        {/* แถบปุ่มสลับไปหน้าพนักงาน */}
         <div className="w-full max-w-5xl flex justify-between items-center gap-2 mb-4">
           <span className="text-[11px] sm:text-xs font-mono uppercase tracking-widest text-emerald-400/80">
             TIME TRACK • OWNER
@@ -247,7 +258,6 @@ export default function AdminLogin({ onLoginSuccess, onSwitchToEmployee }) {
               </div>
             </div>
 
-            {/* ตัวเลือกจดจำการเข้าสู่ระบบ */}
             <div className="flex items-center justify-between pt-0.5">
               <label className="inline-flex items-center space-x-2.5 cursor-pointer select-none group">
                 <button
@@ -264,7 +274,7 @@ export default function AdminLogin({ onLoginSuccess, onSwitchToEmployee }) {
                   {rememberMe && <Check size={14} strokeWidth={3} />}
                 </button>
                 <span className="text-xs sm:text-sm font-semibold text-gray-700 group-hover:text-emerald-950">
-                  จดจำรหัสผ่าน
+                  จดจำการเข้าสู่ระบบ
                 </span>
               </label>
             </div>
@@ -281,11 +291,9 @@ export default function AdminLogin({ onLoginSuccess, onSwitchToEmployee }) {
         </div>
       </div>
 
-      {/* Footer ด้านล่างสุด */}
       <div className="w-full p-4 text-center text-xs text-gray-400 shrink-0">
         TIME TRACK © Owner 2026 • <span className="font-mono">v1.0.0</span>
       </div>
-
     </div>
   );
 }

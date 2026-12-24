@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import EmployeeLogin from './pages/employee/EmployeeLogin';
 import EmployeeDashboard from './pages/employee/EmployeeDashboard';
 import EmployeeRegister from './pages/employee/EmployeeRegister';
@@ -6,57 +6,119 @@ import AdminLogin from './pages/admin/AdminLogin';
 import AdminDashboard from './pages/admin/AdminDashboard';
 import BranchSelect from './pages/BranchSelect';
 import SuperAdminDashboard from './pages/SuperAdminDashboard';
-import { supabase, setActiveShopId } from './services/supabaseClient';
+import {
+  supabase,
+  setActiveShopId,
+  getSessionToken,
+  revokeAndClearSession
+} from './services/supabaseClient';
 import {
   Lock, PhoneCall, RefreshCw, LogOut,
-  Sparkles, Crown, Clock, AlertTriangle, X, Copy, Check
+  Sparkles, Crown, Clock, AlertTriangle, AlertCircle, X, Copy, Check, ArrowLeftRight
 } from 'lucide-react';
 
-// วันที่ปัจจุบันตามเวลาท้องถิ่น (YYYY-MM-DD) กันคลาดเคลื่อนช่วง 00:00-06:59 น. ของไทย
-const getLocalTodayStr = () => {
-  const now = new Date();
-  const offset = now.getTimezoneOffset() * 60000;
-  return new Date(now.getTime() - offset).toISOString().split('T')[0];
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const safeGetLocalStorage = (key) => {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+};
+
+const getUrlParams = () => {
+  try {
+    return typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search)
+      : new URLSearchParams();
+  } catch {
+    return new URLSearchParams();
+  }
+};
+
+// แปลงวันที่ YYYY-MM-DD แบบ Local Time และตรวจความถูกต้องจริง (กันเคสอย่าง 2026-02-31)
+const parseDateOnly = (dateStr) => {
+  if (!dateStr) return null;
+  const match = String(dateStr).slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  const dt = new Date(y, m - 1, d);
+  if (
+    Number.isNaN(dt.getTime()) ||
+    dt.getFullYear() !== y ||
+    dt.getMonth() !== m - 1 ||
+    dt.getDate() !== d
+  ) {
+    return null;
+  }
+  return dt;
 };
 
 // คำนวณจำนวนวันที่เหลือก่อนหมดอายุ (0 = วันนี้, ติดลบ = เลยกำหนดแล้ว)
 const getDaysRemaining = (dateStr) => {
-  if (!dateStr) return null;
-  const clean = String(dateStr).slice(0, 10);
-  const parts = clean.split('-').map(Number);
-  if (parts.length !== 3 || parts.some(isNaN)) return null;
-  const [y, m, d] = parts;
+  const target = parseDateOnly(dateStr);
+  if (!target) return null;
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const target = new Date(y, m - 1, d);
-  return Math.round((target - today) / (1000 * 60 * 60 * 24));
+  return Math.round((target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
 };
 
 // แปลงวันที่ YYYY-MM-DD เป็นรูปแบบไทยสั้นๆ
 const formatDateThai = (dateStr) => {
-  if (!dateStr) return '';
-  const clean = String(dateStr).slice(0, 10);
-  const [y, m, d] = clean.split('-').map(Number);
-  if (!y || !m || !d) return clean;
-  const dt = new Date(y, m - 1, d);
+  const dt = parseDateOnly(dateStr);
+  if (!dt) return dateStr ? String(dateStr).slice(0, 10) : '';
   return dt.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
+};
+
+const copyTextToClipboard = async (text) => {
+  try {
+    if (navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
 };
 
 export default function App() {
   // ตรวจสอบว่าเข้าเว็บผ่านลิงก์สมัครพนักงานของร้าน (?shop=...) หรือไม่
   const [urlShopId, setUrlShopId] = useState(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get('shop') || '';
+    const params = getUrlParams();
+    if (params.get('super') === '1') return '';
+    const shopParam = (params.get('shop') || '').trim();
+    // ตั้งค่ารหัสร้านเฉพาะกรณีเป็น UUID ที่ถูกต้องเท่านั้น
+    if (shopParam && UUID_REGEX.test(shopParam)) setActiveShopId(shopParam);
+    return shopParam;
   });
 
   const [currentUser, setCurrentUser] = useState(null);
   const [selectedBranch, setSelectedBranch] = useState(null);
   const [viewState, setViewState] = useState(() => {
-    const params = new URLSearchParams(window.location.search);
+    const params = getUrlParams();
     if (params.get('super') === '1') return 'super-admin';
-    if (params.get('shop')) return 'employee-register';
-    // หากเจ้าของร้านเคยเปิด Auto-Login ไว้ ให้เปิดหน้า admin-login เพื่อตรวจ Session ทันที
-    if (localStorage.getItem('timetrack_admin_auto_login')) return 'admin-login';
+    if ((params.get('shop') || '').trim()) return 'employee-register';
+    // รองรับทั้ง token ใหม่ และ key เก่าชั่วคราวเพื่อให้ลูกค้าเดิมถูกพาไปหน้าแอดมินเพื่อล็อกอินรับ token ใหม่
+    if (getSessionToken('admin') || safeGetLocalStorage('timetrack_admin_auto_login')) {
+      return 'admin-login';
+    }
     return 'employee-login';
   });
 
@@ -64,6 +126,7 @@ export default function App() {
   const [suspendedShop, setSuspendedShop] = useState(null);
   const [shopPlanInfo, setShopPlanInfo] = useState(null);
   const [checkingStatus, setCheckingStatus] = useState(false);
+  const [checkError, setCheckError] = useState('');
 
   // State สำหรับแถบแจ้งเตือนทดลองใช้ / ใกล้หมดอายุ และหน้าต่างติดต่อเปิดใช้งานจริง
   const [dismissedBannerKey, setDismissedBannerKey] = useState('');
@@ -71,40 +134,65 @@ export default function App() {
   const [copiedContact, setCopiedContact] = useState(false);
 
   const latestCheckIdRef = useRef(0);
+  const prevCheckedShopIdRef = useRef('');
+  const copyTimerRef = useRef(null);
 
   const activeShopId =
-    viewState === 'super-admin'
+    viewState === 'super-admin' ||
+    viewState === 'branch-select' ||
+    viewState === 'admin-login' ||
+    viewState === 'employee-login'
       ? ''
       : selectedBranch?.id || currentUser?.shop_id || urlShopId || '';
 
-  // ซิงค์รหัสร้านเข้า Header และตรวจสอบสถานะการชำระเงิน/ประเภทบัญชีทุกครั้งที่เปลี่ยนหน้า/รีเฟรช
-  useEffect(() => {
-    setActiveShopId(activeShopId);
-    if (activeShopId && viewState !== 'super-admin') {
-      checkShopSubscription(activeShopId);
-    } else {
-      setSuspendedShop(null);
-      setShopPlanInfo(null);
-    }
-  }, [activeShopId, viewState]);
+  // ตรวจ Soft Lock เฉพาะเมื่ออยู่ภายในร้านนั้นจริง และรหัสร้านเป็น UUID ที่ถูกต้อง
+  const shouldCheckSubscription =
+    Boolean(activeShopId) &&
+    UUID_REGEX.test(activeShopId) &&
+    (viewState === 'employee-register' ||
+      viewState === 'employee-dashboard' ||
+      viewState === 'admin-dashboard');
 
-  const checkShopSubscription = async (shopIdToCheck) => {
-    if (!shopIdToCheck) return null;
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showUpgradeModal) return;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setShowUpgradeModal(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showUpgradeModal]);
+
+  const checkShopSubscription = useCallback(async (shopIdToCheck) => {
+    if (!shopIdToCheck || !UUID_REGEX.test(shopIdToCheck)) return null;
     const reqId = ++latestCheckIdRef.current;
     setCheckingStatus(true);
+    setCheckError('');
+
     try {
+      setActiveShopId(shopIdToCheck);
+
       let { data, error } = await supabase
         .from('shops')
         .select('id, shop_name, subscription_status, expire_date, plan_type')
         .eq('id', shopIdToCheck)
         .single();
 
-      // Fallback กรณียังไม่ได้รัน SQL เพิ่มคอลัมน์ plan_type
+      if (reqId !== latestCheckIdRef.current) return null;
+
+      // Fallback กรณีฐานข้อมูลไม่มีคอลัมน์ plan_type
       if (
         error &&
         (error.code === '42703' ||
           error.code === 'PGRST204' ||
-          error.message?.includes('plan_type'))
+          String(error.message || '').toLowerCase().includes('plan_type'))
       ) {
         const retry = await supabase
           .from('shops')
@@ -117,83 +205,140 @@ export default function App() {
 
       if (reqId !== latestCheckIdRef.current) return null;
 
-      if (!error && data) {
-        const planType = data.plan_type === 'trial' ? 'trial' : 'paid';
-        const today = getLocalTodayStr();
-        const expireStr = data.expire_date ? String(data.expire_date).slice(0, 10) : null;
-        const daysLeft = expireStr ? getDaysRemaining(expireStr) : null;
-        const isExpired = Boolean(expireStr && expireStr < today);
-        const isManuallySuspended = data.subscription_status === 'suspended';
-        const isLocked = isManuallySuspended || isExpired;
+      if (error) throw error;
+      if (!data) return null;
 
-        const enriched = {
-          ...data,
-          plan_type: planType,
-          expire_date: expireStr,
-          daysLeft,
-          isLocked
-        };
+      const planType = data.plan_type === 'trial' ? 'trial' : 'paid';
+      const validExpireDate = parseDateOnly(data.expire_date)
+        ? String(data.expire_date).slice(0, 10)
+        : null;
+      const daysLeft = validExpireDate ? getDaysRemaining(validExpireDate) : null;
+      const isExpired = daysLeft !== null && daysLeft < 0;
+      const isManuallySuspended = data.subscription_status === 'suspended';
+      const isLocked = isManuallySuspended || isExpired;
 
-        setShopPlanInfo(enriched);
+      const enriched = {
+        ...data,
+        plan_type: planType,
+        expire_date: validExpireDate,
+        daysLeft,
+        isLocked
+      };
 
-        if (isManuallySuspended) {
-          setSuspendedShop({ ...enriched, lockReason: 'suspended' });
-        } else if (isExpired) {
-          setSuspendedShop({
-            ...enriched,
-            lockReason: planType === 'trial' ? 'trial_expired' : 'paid_expired'
-          });
-        } else {
-          setSuspendedShop(null);
-        }
+      setShopPlanInfo(enriched);
+      setCheckError('');
 
-        return enriched;
+      if (isManuallySuspended) {
+        setSuspendedShop({ ...enriched, lockReason: 'suspended' });
+      } else if (isExpired) {
+        setSuspendedShop({
+          ...enriched,
+          lockReason: planType === 'trial' ? 'trial_expired' : 'paid_expired'
+        });
+      } else {
+        setSuspendedShop(null);
       }
-      return null;
+
+      return enriched;
     } catch (err) {
+      if (reqId !== latestCheckIdRef.current) return null;
       console.error('Error checking shop status:', err);
+      setCheckError('ไม่สามารถเชื่อมต่อเพื่อตรวจสอบสถานะร้านได้ กรุณาลองใหม่อีกครั้ง');
       return null;
     } finally {
       if (reqId === latestCheckIdRef.current) {
         setCheckingStatus(false);
       }
     }
-  };
+  }, []);
+
+  // ซิงค์รหัสร้านเข้า Header และตรวจสอบสถานะการชำระเงิน/ประเภทบัญชีทุกครั้งที่เปลี่ยนหน้า/สาขา
+  useEffect(() => {
+    setActiveShopId(UUID_REGEX.test(activeShopId) ? activeShopId : '');
+
+    if (!shouldCheckSubscription) {
+      latestCheckIdRef.current += 1;
+      prevCheckedShopIdRef.current = '';
+      setSuspendedShop(null);
+      setShopPlanInfo(null);
+      setCheckError('');
+      setCheckingStatus(false);
+      setShowUpgradeModal(false);
+      setCopiedContact(false);
+      return;
+    }
+
+    // ล้างสถานะร้านเก่าทันทีเมื่อสลับสาขา กันหน้าล็อกหรือแถบเตือนของร้านเดิมแวบค้าง
+    if (prevCheckedShopIdRef.current !== activeShopId) {
+      prevCheckedShopIdRef.current = activeShopId;
+      setSuspendedShop(null);
+      setShopPlanInfo(null);
+      setCheckError('');
+      setShowUpgradeModal(false);
+      setCopiedContact(false);
+    }
+
+    checkShopSubscription(activeShopId);
+
+    return () => {
+      latestCheckIdRef.current += 1;
+    };
+  }, [activeShopId, shouldCheckSubscription, checkShopSubscription]);
 
   const handleCopyUpgradeMessage = async () => {
     if (!shopPlanInfo) return;
     const isTrial = shopPlanInfo.plan_type === 'trial';
     const text = `สวัสดีครับ สนใจ${isTrial ? 'เปิดใช้งานจริง' : 'ต่ออายุการใช้งาน'}ระบบ TimeTrack\nร้าน: ${shopPlanInfo.shop_name}\nรหัสร้าน: ${shopPlanInfo.id}\nสถานะปัจจุบัน: ${isTrial ? 'ทดลองใช้' : 'ใช้งานจริง'}${shopPlanInfo.expire_date ? ` (หมดอายุ ${formatDateThai(shopPlanInfo.expire_date)})` : ''}`;
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       setCopiedContact(true);
-      setTimeout(() => setCopiedContact(false), 2000);
-    } catch {
+      copyTimerRef.current = setTimeout(() => setCopiedContact(false), 2000);
+    } else {
       alert('ไม่สามารถคัดลอกอัตโนมัติได้ กรุณาแอด LINE: @arif_mrn');
     }
   };
 
-  const clearShopUrlParam = () => {
-    if (window.location.search) {
-      window.history.replaceState({}, document.title, window.location.pathname);
-    }
+  const clearShopUrlParam = useCallback(() => {
+    try {
+      if (typeof window !== 'undefined' && window.location.search) {
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
+    } catch {}
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     setUrlShopId('');
     setActiveShopId('');
     setSuspendedShop(null);
     setShopPlanInfo(null);
+    setCheckError('');
     setShowUpgradeModal(false);
     setCopiedContact(false);
+  }, []);
+
+  const handleSwitchBranchFromLock = () => {
+    latestCheckIdRef.current += 1;
+    prevCheckedShopIdRef.current = '';
+    setSelectedBranch(null);
+    setSuspendedShop(null);
+    setShopPlanInfo(null);
+    setCheckError('');
+    setShowUpgradeModal(false);
+    setActiveShopId('');
+    setViewState('branch-select');
   };
 
   const handleFullLogout = () => {
-    // ล้างค่า Auto-login ของทั้งพนักงานและแอดมินเมื่อกดปุ่มออกจากระบบ
-    localStorage.removeItem('timetrack_emp_auto_login');
-    localStorage.removeItem('timetrack_admin_auto_login');
+    // ล้างค่าในเครื่องทันทีแบบ synchronous และเพิกถอน session token ฝั่งฐานข้อมูล
+    void revokeAndClearSession('admin');
+    void revokeAndClearSession('employee');
 
+    latestCheckIdRef.current += 1;
+    prevCheckedShopIdRef.current = '';
     setCurrentUser(null);
     setSelectedBranch(null);
     setSuspendedShop(null);
     setShopPlanInfo(null);
+    setCheckError('');
     setDismissedBannerKey('');
     setShowUpgradeModal(false);
     clearShopUrlParam();
@@ -212,10 +357,12 @@ export default function App() {
     );
   }
 
-  // 🚨 หน้าจอแจ้งเตือนเต็มหน้าจอ (Soft Lock) แยกตามกรณี: หมดช่วงทดลองใช้ / หมดอายุรอบบิล / ถูกระงับ
+  // หน้าจอแจ้งเตือนเต็มหน้าจอ (Soft Lock)
   if (suspendedShop) {
     const isTrialExpired = suspendedShop.lockReason === 'trial_expired';
     const isPaidExpired = suspendedShop.lockReason === 'paid_expired';
+    const canSwitchBranch = viewState === 'admin-dashboard' && Boolean(currentUser);
+    const isRegisterScreen = viewState === 'employee-register';
 
     const lockTheme = isTrialExpired
       ? {
@@ -252,7 +399,7 @@ export default function App() {
         };
 
     return (
-      <div className="min-h-screen w-full bg-slate-900/95 backdrop-blur-md flex items-center justify-center p-4 z-50">
+      <div className="min-h-screen w-full bg-slate-900/95 backdrop-blur-md flex items-center justify-center p-4">
         <div
           className={`bg-white rounded-[32px] p-6 sm:p-8 max-w-md w-full text-center space-y-5 shadow-2xl border ${lockTheme.border} animate-in fade-in zoom-in duration-200`}
         >
@@ -294,22 +441,42 @@ export default function App() {
             <p className="text-xs sm:text-sm text-emerald-700 font-mono font-bold">โทร: 081-007-2917</p>
           </div>
 
+          {checkError && (
+            <div className="p-3 bg-red-50 border border-red-200 text-red-700 rounded-2xl text-xs font-semibold flex items-center space-x-2 text-left">
+              <AlertCircle size={16} className="shrink-0" />
+              <span>{checkError}</span>
+            </div>
+          )}
+
           <div className="space-y-2.5 pt-1">
             <button
+              type="button"
               onClick={() => checkShopSubscription(suspendedShop.id)}
               disabled={checkingStatus}
-              className="w-full py-3.5 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-2 transition shadow-md active:scale-95 cursor-pointer"
+              className="w-full py-3.5 bg-[#15803d] hover:bg-emerald-800 disabled:opacity-70 disabled:cursor-not-allowed text-white font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-2 transition shadow-md active:scale-95 cursor-pointer"
             >
               <RefreshCw size={16} className={checkingStatus ? 'animate-spin' : ''} />
               <span>{checkingStatus ? 'กำลังตรวจสอบสถานะ...' : lockTheme.retryText}</span>
             </button>
 
+            {canSwitchBranch && (
+              <button
+                type="button"
+                onClick={handleSwitchBranchFromLock}
+                className="w-full py-3 bg-emerald-50 hover:bg-emerald-100 text-[#15803d] font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer"
+              >
+                <ArrowLeftRight size={15} />
+                <span>สลับไปเลือกสาขาอื่น</span>
+              </button>
+            )}
+
             <button
+              type="button"
               onClick={handleFullLogout}
               className="w-full py-3 bg-gray-100 hover:bg-gray-200 text-gray-600 font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer"
             >
               <LogOut size={15} />
-              <span>ออกจากระบบ</span>
+              <span>{isRegisterScreen ? 'กลับหน้าเข้าสู่ระบบ' : 'ออกจากระบบ'}</span>
             </button>
           </div>
         </div>
@@ -340,11 +507,12 @@ export default function App() {
       <AdminLogin
         onLoginSuccess={(user) => {
           setCurrentUser(user);
-          if (user?.shop_id) setActiveShopId(user.shop_id);
+          setActiveShopId('');
           setViewState('branch-select');
         }}
         onSwitchToEmployee={() => {
-          localStorage.removeItem('timetrack_admin_auto_login');
+          void revokeAndClearSession('admin');
+          setActiveShopId('');
           setViewState('employee-login');
         }}
       />
@@ -358,11 +526,12 @@ export default function App() {
         currentUser={currentUser}
         onSelectBranch={(branch) => {
           setSelectedBranch(branch);
-          // ซิงค์ shop_id ใน currentUser ให้ตรงกับสาขาที่เลือกทุกหน้าย่อย
-          setCurrentUser((prev) =>
-            prev ? { ...prev, shop_id: branch.id, shops: branch } : prev
-          );
-          setActiveShopId(branch?.id || '');
+          if (branch?.id) {
+            setCurrentUser((prev) =>
+              prev ? { ...prev, shop_id: branch.id, shops: branch } : prev
+            );
+            setActiveShopId(branch.id);
+          }
           setViewState('admin-dashboard');
         }}
         onLogout={handleFullLogout}
@@ -370,18 +539,20 @@ export default function App() {
     );
   }
 
-  // 4. หน้าแอดมิน Dashboard (พร้อมแถบแจ้งเตือนทดลองใช้ / ใกล้หมดอายุสำหรับเจ้าของร้าน)
+  // 4. หน้าแอดมิน Dashboard
   if (viewState === 'admin-dashboard') {
-    const isTrial = shopPlanInfo?.plan_type === 'trial';
-    const daysLeft = shopPlanInfo?.daysLeft ?? null;
+    const isCurrentPlan = Boolean(shopPlanInfo && shopPlanInfo.id === activeShopId);
+    const planInfo = isCurrentPlan ? shopPlanInfo : null;
+    const isTrial = planInfo?.plan_type === 'trial';
+    const daysLeft = planInfo?.daysLeft ?? null;
     const isDueToday = daysLeft === 0;
     const isExpiringSoon = daysLeft !== null && daysLeft >= 0 && daysLeft <= 3;
     const isPaidExpiringSoon = !isTrial && isExpiringSoon;
-    const bannerKey = shopPlanInfo
-      ? `${shopPlanInfo.id}_${shopPlanInfo.plan_type}_${shopPlanInfo.expire_date || 'none'}`
+    const bannerKey = planInfo
+      ? `${planInfo.id}_${planInfo.plan_type}_${planInfo.expire_date || 'none'}`
       : '';
     const shouldShowBanner = Boolean(
-      shopPlanInfo && (isTrial || isPaidExpiringSoon) && dismissedBannerKey !== bannerKey
+      planInfo && (isTrial || isPaidExpiringSoon) && dismissedBannerKey !== bannerKey
     );
 
     const bannerBg = isDueToday
@@ -408,8 +579,8 @@ export default function App() {
                     : isDueToday
                     ? ' • หมดอายุวันนี้'
                     : ` • เหลืออีก ${daysLeft} วัน`}
-                  {shopPlanInfo.expire_date && daysLeft > 0
-                    ? ` (ถึง ${formatDateThai(shopPlanInfo.expire_date)})`
+                  {planInfo.expire_date && daysLeft !== null && daysLeft > 0
+                    ? ` (ถึง ${formatDateThai(planInfo.expire_date)})`
                     : ''}
                 </span>
               </div>
@@ -419,6 +590,7 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setCopiedContact(false);
+                    setCheckError('');
                     setShowUpgradeModal(true);
                   }}
                   className="px-2.5 py-1 bg-white text-gray-900 hover:bg-gray-100 rounded-lg text-[10px] sm:text-xs font-extrabold transition cursor-pointer whitespace-nowrap"
@@ -428,6 +600,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setDismissedBannerKey(bannerKey)}
+                  aria-label="ซ่อนแถบแจ้งเตือนชั่วคราว"
                   title="ซ่อนแถบแจ้งเตือนชั่วคราว"
                   className="p-1 hover:bg-white/20 rounded-md transition cursor-pointer shrink-0"
                 >
@@ -443,16 +616,17 @@ export default function App() {
           selectedBranch={selectedBranch}
           onSwitchBranch={() => {
             setSelectedBranch(null);
+            setActiveShopId('');
             setViewState('branch-select');
           }}
           onLogout={handleFullLogout}
         />
 
         {/* Modal ติดต่อเปิดใช้งานจริง / ต่ออายุ */}
-        {showUpgradeModal && shopPlanInfo && (
+        {showUpgradeModal && planInfo && (
           <div
             onClick={() => setShowUpgradeModal(false)}
-            className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-in fade-in duration-150"
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-[80] animate-in fade-in duration-150"
           >
             <div
               onClick={(e) => e.stopPropagation()}
@@ -467,11 +641,11 @@ export default function App() {
                   {isTrial ? 'อัปเกรดเป็นใช้งานจริง' : 'ต่ออายุรอบการใช้งาน'}
                 </h3>
                 <p className="text-xs text-gray-500">
-                  ร้าน: <strong className="text-gray-800">{shopPlanInfo.shop_name}</strong>
-                  {shopPlanInfo.expire_date && (
+                  ร้าน: <strong className="text-gray-800">{planInfo.shop_name}</strong>
+                  {planInfo.expire_date && (
                     <>
                       <br />
-                      ครบกำหนดวันที่ {formatDateThai(shopPlanInfo.expire_date)}
+                      ครบกำหนดวันที่ {formatDateThai(planInfo.expire_date)}
                     </>
                   )}
                 </p>
@@ -488,6 +662,13 @@ export default function App() {
                   ข้อมูลพนักงาน ตารางกะ และประวัติลงเวลาทั้งหมดจะถูกเก็บไว้ต่อเนื่องไม่ต้องตั้งค่าใหม่
                 </p>
               </div>
+
+              {checkError && (
+                <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-xl text-[11px] font-semibold flex items-center space-x-1.5 text-left">
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span>{checkError}</span>
+                </div>
+              )}
 
               <div className="space-y-2">
                 <button
@@ -516,7 +697,7 @@ export default function App() {
                   type="button"
                   disabled={checkingStatus}
                   onClick={async () => {
-                    const updated = await checkShopSubscription(shopPlanInfo.id);
+                    const updated = await checkShopSubscription(planInfo.id);
                     if (
                       updated &&
                       updated.plan_type === 'paid' &&
@@ -526,7 +707,7 @@ export default function App() {
                       setShowUpgradeModal(false);
                     }
                   }}
-                  className="w-full py-2.5 bg-emerald-50 hover:bg-emerald-100 text-[#15803d] font-bold rounded-2xl text-xs flex items-center justify-center space-x-1.5 transition cursor-pointer"
+                  className="w-full py-2.5 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-60 disabled:cursor-not-allowed text-[#15803d] font-bold rounded-2xl text-xs flex items-center justify-center space-x-1.5 transition cursor-pointer"
                 >
                   <RefreshCw size={14} className={checkingStatus ? 'animate-spin' : ''} />
                   <span>{checkingStatus ? 'กำลังตรวจสอบ...' : 'อัปเดตสถานะล่าสุด'}</span>
@@ -566,7 +747,8 @@ export default function App() {
         setViewState('employee-dashboard');
       }}
       onSwitchToAdmin={() => {
-        localStorage.removeItem('timetrack_emp_auto_login');
+        void revokeAndClearSession('employee');
+        setActiveShopId('');
         setViewState('admin-login');
       }}
     />

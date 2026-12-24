@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { supabase, setActiveShopId } from '../../services/supabaseClient';
 import {
   ArrowLeft, CheckCircle2, Search, X, Calendar, Users,
-  Home, Calculator, Settings, AlertTriangle, Plus
+  Home, Calculator, Settings, AlertTriangle, Plus, RefreshCw
 } from 'lucide-react';
 import {
   calculateLateMinutes,
@@ -34,6 +34,28 @@ const avatarCacheByShop = {};
 const EMPLOYEE_SELECT_COLS =
   'id, name, position, work_start, work_end, off_day, is_flexible_shift, status, shops(default_work_start, default_work_end, default_off_day)';
 
+const THAI_DAYS = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์'];
+
+const normalizeTimeHHmm = (val, fallback) => {
+  if (typeof val !== 'string' || !val.includes(':')) return fallback;
+  return val.trim().slice(0, 5);
+};
+
+const normalizeOffDayName = (val) => {
+  if (!val) return '';
+  const clean = String(val).trim().replace(/^วัน/, '');
+  if (!clean || clean === 'ไม่มีวันหยุด' || clean === 'ตามตารางกะ') return '';
+  return clean;
+};
+
+// แปลงวันที่ใบลาเป็น YYYY-MM-DD ตามเวลาท้องถิ่น (รองรับทั้งคอลัมน์ DATE และ TIMESTAMPTZ)
+const toDateKey = (val) => {
+  if (!val) return '';
+  const s = String(val).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  return toLocalDateStr(s);
+};
+
 export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabChange }) {
   const [viewMode, setViewMode] = useState('daily'); // 'daily' | 'monthly'
   const [selectedDate, setSelectedDate] = useState(getLocalTodayStr);
@@ -45,6 +67,7 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
   const [monthlyRecords, setMonthlyRecords] = useState([]);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [filterStatus, setFilterStatus] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -75,6 +98,8 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
   const monthlyReqIdRef = useRef(0);
   const shiftReqIdRef = useRef(0);
   const toastTimerRef = useRef(null);
+  const prevShopIdRef = useRef(null);
+  const avatarRefreshedShopRef = useRef(null);
 
   const showToast = (message, type = 'success') => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -90,24 +115,45 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
     };
   }, []);
 
-  // รีเซ็ตตัวกรองพนักงานและคำค้นหาเมื่อเปลี่ยนสาขา
   useEffect(() => {
-    setSelectedEmpFilter('all');
-    setSearchQuery('');
-  }, [selectedBranch?.id]);
+    const shopId = selectedBranch?.id || null;
 
-  useEffect(() => {
-    if (selectedBranch?.id) {
-      setActiveShopId(selectedBranch.id);
+    if (!shopId) {
+      prevShopIdRef.current = null;
+      avatarRefreshedShopRef.current = null;
+      setDailyEmployees([]);
+      setEmployeeOptions([]);
+      setMonthlyRecords([]);
+      setLoadError('');
+      setLoading(false);
+      return;
     }
+
+    // เคลียร์ state และปิด Modal เดิมเมื่อสลับสาขา
+    if (prevShopIdRef.current !== shopId) {
+      prevShopIdRef.current = shopId;
+      avatarRefreshedShopRef.current = null;
+      setSelectedEmpFilter('all');
+      setSearchQuery('');
+      setDailyEmployees([]);
+      setEmployeeOptions([]);
+      setMonthlyRecords([]);
+      setPreviewPhoto(null);
+      setDeleteTarget(null);
+      setEntryModal((prev) => ({ ...prev, open: false }));
+      setLoadError('');
+    }
+
+    setActiveShopId(shopId);
     setFilterStatus('all');
     setVisibleCount(PAGE_SIZE);
+
     if (viewMode === 'daily') {
-      fetchDailyAttendance();
+      fetchDailyAttendance(false);
     } else {
-      fetchMonthlyHistory();
+      fetchMonthlyHistory(false);
     }
-  }, [selectedBranch, viewMode, selectedDate, selectedMonth]);
+  }, [selectedBranch?.id, viewMode, selectedDate, selectedMonth]);
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
@@ -115,13 +161,15 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
 
   // ดึง time_entries แบบไม่ดึงรูป Base64 ขนาดใหญ่
   const fetchTimeEntriesLight = async (shopId, startIso, endIso, orderDesc = false) => {
+    if (!shopId) return { data: [], error: new Error('ไม่พบรหัสสาขา') };
+
     const buildQuery = (cols) => {
       let q = supabase
         .from('time_entries')
         .select(cols)
+        .eq('shop_id', shopId)
         .gte('created_at', startIso)
         .lte('created_at', endIso);
-      if (shopId) q = q.eq('shop_id', shopId);
       if (orderDesc) q = q.order('created_at', { ascending: false });
       return q;
     };
@@ -139,34 +187,42 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
   };
 
   // โหลดรูปโปรไฟล์ + รูปถ่ายเข้า-ออกเบื้องหลัง (ใช้ร่วมกันทั้ง 2 โหมด)
-  const fetchMediaBackground = (shopId, startIso, endIso, hasEntries) => {
-    const avatarPromise =
-      !avatarCacheByShop[shopId] && selectedBranch?.id
-        ? supabase
-            .from('users')
-            .select('id, avatar_url')
-            .eq('role', 'employee')
-            .eq('shop_id', selectedBranch.id)
-            .not('avatar_url', 'is', null)
-            .then(({ data }) => {
-              const map = {};
-              (data || []).forEach((r) => {
-                map[r.id] = r.avatar_url;
-              });
-              avatarCacheByShop[shopId] = map;
-              return map;
-            })
-        : Promise.resolve(avatarCacheByShop[shopId] || {});
+  const fetchMediaBackground = (shopId, startIso, endIso, hasEntries, forceRefreshAvatars = false) => {
+    const shouldFetchAvatars = forceRefreshAvatars || avatarRefreshedShopRef.current !== shopId;
+    if (shouldFetchAvatars) {
+      avatarRefreshedShopRef.current = shopId;
+    }
+
+    const avatarPromise = shouldFetchAvatars
+      ? supabase
+          .from('users')
+          .select('id, avatar_url')
+          .eq('role', 'employee')
+          .eq('shop_id', shopId)
+          .not('avatar_url', 'is', null)
+          .then(({ data, error }) => {
+            if (error) {
+              avatarRefreshedShopRef.current = null;
+              return null;
+            }
+            const map = {};
+            (data || []).forEach((r) => {
+              map[r.id] = r.avatar_url;
+            });
+            avatarCacheByShop[shopId] = map;
+            return map;
+          })
+      : Promise.resolve(avatarCacheByShop[shopId] || null);
 
     const photoPromise = hasEntries
-      ? (() => {
-          let q = supabase
-            .from('time_entries')
-            .select('id, check_in_photo, check_out_photo')
-            .gte('created_at', startIso)
-            .lte('created_at', endIso);
-          if (selectedBranch?.id) q = q.eq('shop_id', selectedBranch.id);
-          return q.then(({ data }) => {
+      ? supabase
+          .from('time_entries')
+          .select('id, check_in_photo, check_out_photo')
+          .eq('shop_id', shopId)
+          .gte('created_at', startIso)
+          .lte('created_at', endIso)
+          .then(({ data, error }) => {
+            if (error) return null;
             const photoMap = {};
             (data || []).forEach((p) => {
               photoMap[p.id] = {
@@ -175,8 +231,7 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
               };
             });
             return photoMap;
-          });
-        })()
+          })
       : Promise.resolve({});
 
     return Promise.all([avatarPromise, photoPromise]);
@@ -184,18 +239,27 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
 
   // 1. ดึงข้อมูลแบบรายวัน
   const fetchDailyAttendance = async (forceRefresh = false) => {
-    const reqId = ++dailyReqIdRef.current;
-    const shopId = selectedBranch?.id || 'default';
-    const targetDateStr = selectedDate || getLocalTodayStr();
-    const cacheKey = `${shopId}_${targetDateStr}`;
+    const shopId = selectedBranch?.id;
+    if (!shopId) return;
 
-    if (!forceRefresh && dailyAttendanceCache[cacheKey]) {
-      setDailyEmployees(dailyAttendanceCache[cacheKey]);
-      setEmployeeOptions(dailyAttendanceCache[cacheKey]);
+    const reqId = ++dailyReqIdRef.current;
+    const targetDateStr =
+      typeof selectedDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate)
+        ? selectedDate
+        : getLocalTodayStr();
+    const cacheKey = `${shopId}_${targetDateStr}`;
+    const hasCache = Boolean(dailyAttendanceCache[cacheKey]);
+
+    if (!forceRefresh && hasCache) {
+      const cached = dailyAttendanceCache[cacheKey];
+      setDailyEmployees(cached);
+      setEmployeeOptions(cached.filter((e) => e.status === 'approved'));
       setLoading(false);
     } else {
       setLoading(true);
     }
+    setLoadError('');
+    setActiveShopId(shopId);
 
     try {
       const [ty, tm, td] = targetDateStr.split('-').map(Number);
@@ -203,56 +267,68 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
       const endOfDay = new Date(ty, tm - 1, td, 23, 59, 59, 999);
       const startIso = startOfDay.toISOString();
       const endIso = endOfDay.toISOString();
-
-      const thaiDays = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์'];
-      const targetThaiDay = thaiDays[startOfDay.getDay()];
-
-      let empQuery = supabase
-        .from('users')
-        .select(EMPLOYEE_SELECT_COLS)
-        .eq('role', 'employee')
-        .eq('status', 'approved');
-      if (selectedBranch?.id) empQuery = empQuery.eq('shop_id', selectedBranch.id);
-
-      let schedQuery = supabase
-        .from('employee_schedules')
-        .select('employee_id, start_time, end_time, shift_name, is_off_day')
-        .eq('work_date', targetDateStr);
-      if (selectedBranch?.id) schedQuery = schedQuery.eq('shop_id', selectedBranch.id);
-
-      let leaveQuery = supabase
-        .from('leaves')
-        .select('user_id, leave_type, reason')
-        .eq('status', 'approved')
-        .lte('start_date', endIso)
-        .gte('end_date', startIso);
-      if (selectedBranch?.id) leaveQuery = leaveQuery.eq('shop_id', selectedBranch.id);
+      const targetThaiDay = THAI_DAYS[startOfDay.getDay()];
 
       const [empRes, timeRes, schedRes, leaveRes] = await Promise.all([
-        empQuery,
-        fetchTimeEntriesLight(selectedBranch?.id, startIso, endIso, false),
-        schedQuery,
-        leaveQuery
+        supabase
+          .from('users')
+          .select(EMPLOYEE_SELECT_COLS)
+          .eq('role', 'employee')
+          .eq('shop_id', shopId),
+        fetchTimeEntriesLight(shopId, startIso, endIso, false),
+        supabase
+          .from('employee_schedules')
+          .select('employee_id, start_time, end_time, shift_name, is_off_day')
+          .eq('shop_id', shopId)
+          .eq('work_date', targetDateStr),
+        supabase
+          .from('leaves')
+          .select('user_id, leave_type, reason, start_date, end_date')
+          .eq('shop_id', shopId)
+          .eq('status', 'approved')
+          .lte('start_date', endIso)
+          .gte('end_date', startIso)
       ]);
 
       if (reqId !== dailyReqIdRef.current) return;
       if (empRes.error) throw empRes.error;
       if (timeRes.error) throw timeRes.error;
+      if (schedRes.error) throw schedRes.error;
+      if (leaveRes.error) throw leaveRes.error;
 
-      const empList = empRes.data || [];
+      const allEmps = empRes.data || [];
+      const approvedEmps = allEmps.filter((e) => e.status === 'approved');
       const timeEntries = timeRes.data || [];
       const daySchedules = schedRes.data || [];
-      const leaveEntries = leaveRes.data || [];
 
-      const cachedAvatars = avatarCacheByShop[shopId] || {};
-      const prevPhotoMap = new Map(
-        (dailyAttendanceCache[cacheKey] || []).map((e) => [
-          e.id,
-          { checkInPhoto: e.checkInPhoto, checkOutPhoto: e.checkOutPhoto }
-        ])
+      // กรองช่วงวันลาซ้ำด้วยวันที่ท้องถิ่น YYYY-MM-DD กันเหลื่อมวันจาก UTC+7 กับคอลัมน์ DATE
+      const leaveEntries = (leaveRes.data || []).filter((l) => {
+        const sKey = toDateKey(l.start_date);
+        const eKey = toDateKey(l.end_date);
+        return sKey && eKey && sKey <= targetDateStr && eKey >= targetDateStr;
+      });
+
+      const entryUserIds = new Set(timeEntries.map((t) => t.user_id));
+      // แสดงเฉพาะพนักงานที่ยัง approved หรือมีรายการลงเวลาจริงในวันนั้น (กันคนลาออกถูกนับขาดงาน)
+      const displayEmps = allEmps.filter(
+        (e) => e.status === 'approved' || entryUserIds.has(e.id)
       );
 
-      const combined = empList.map((emp) => {
+      const cachedAvatars = avatarCacheByShop[shopId] || {};
+      const prevPhotoMap = new Map();
+      (dailyAttendanceCache[cacheKey] || []).forEach((e) => {
+        if (e.entry?.id) {
+          prevPhotoMap.set(e.entry.id, {
+            checkInPhoto: e.checkInPhoto,
+            checkOutPhoto: e.checkOutPhoto
+          });
+        }
+      });
+
+      const branchDefaultStart = normalizeTimeHHmm(selectedBranch?.default_work_start, '16:00');
+      const branchDefaultEnd = normalizeTimeHHmm(selectedBranch?.default_work_end, '00:00');
+
+      const combined = displayEmps.map((emp) => {
         const empEntries = timeEntries
           .filter((e) => e.user_id === emp.id)
           .sort(
@@ -264,28 +340,28 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
         const approvedLeave = leaveEntries.find((l) => l.user_id === emp.id);
         const customSched = daySchedules.find((s) => s.employee_id === emp.id);
 
-        let effectiveStart = emp.work_start || emp.shops?.default_work_start || '16:00';
-        let effectiveEnd = emp.work_end || emp.shops?.default_work_end || '00:00';
-        let shiftName = emp.is_flexible_shift ? 'ตามตารางกะ' : 'กะคงที่';
+        const defaultStart = normalizeTimeHHmm(emp.shops?.default_work_start, branchDefaultStart);
+        const defaultEnd = normalizeTimeHHmm(emp.shops?.default_work_end, branchDefaultEnd);
+        let effectiveStart = normalizeTimeHHmm(emp.work_start, defaultStart);
+        let effectiveEnd = normalizeTimeHHmm(emp.work_end, defaultEnd);
+        const isFlexible = emp.is_flexible_shift === true;
+        let shiftName = isFlexible ? 'ตามตารางกะ' : 'กะคงที่';
         let isOffToday = false;
 
         if (customSched) {
-          if (customSched.is_off_day) {
+          if (customSched.is_off_day === true) {
             isOffToday = true;
             shiftName = customSched.shift_name || 'วันหยุดตามตารางกะ';
           } else {
-            effectiveStart = customSched.start_time || effectiveStart;
-            effectiveEnd = customSched.end_time || effectiveEnd;
+            effectiveStart = normalizeTimeHHmm(customSched.start_time, effectiveStart);
+            effectiveEnd = normalizeTimeHHmm(customSched.end_time, effectiveEnd);
             shiftName = customSched.shift_name || 'กะพิเศษ';
           }
-        } else if (!emp.is_flexible_shift) {
-          const userOffDay = emp.off_day || emp.shops?.default_off_day || '';
-          if (
-            userOffDay &&
-            userOffDay !== 'ไม่มีวันหยุด' &&
-            userOffDay !== 'ตามตารางกะ' &&
-            userOffDay.includes(targetThaiDay)
-          ) {
+        } else if (!isFlexible) {
+          const cleanOffDay = normalizeOffDayName(
+            emp.off_day || emp.shops?.default_off_day || selectedBranch?.default_off_day
+          );
+          if (cleanOffDay && cleanOffDay === targetThaiDay) {
             isOffToday = true;
             shiftName = 'วันหยุดประจำสัปดาห์';
           }
@@ -320,7 +396,7 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
           leaveReason = shiftName;
         }
 
-        const prevPhotos = prevPhotoMap.get(emp.id) || {};
+        const prevPhotos = entry?.id ? prevPhotoMap.get(entry.id) || {} : {};
 
         return {
           ...emp,
@@ -343,18 +419,20 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
 
       dailyAttendanceCache[cacheKey] = combined;
       setDailyEmployees(combined);
-      setEmployeeOptions(empList);
+      setEmployeeOptions(approvedEmps);
       setLoading(false);
 
-      fetchMediaBackground(shopId, startIso, endIso, timeEntries.length > 0)
+      fetchMediaBackground(shopId, startIso, endIso, timeEntries.length > 0, forceRefresh)
         .then(([avatarMap, photoMap]) => {
           if (reqId !== dailyReqIdRef.current) return;
+          if (!avatarMap && !photoMap) return;
+
           setDailyEmployees((prev) => {
             const merged = prev.map((emp) => {
-              const photos = emp.entry ? photoMap[emp.entry.id] : null;
+              const photos = photoMap && emp.entry ? photoMap[emp.entry.id] : null;
               return {
                 ...emp,
-                avatar_url: avatarMap[emp.id] || emp.avatar_url || '',
+                avatar_url: avatarMap ? avatarMap[emp.id] || '' : emp.avatar_url || '',
                 checkInPhoto: photos ? photos.checkInPhoto : emp.checkInPhoto,
                 checkOutPhoto: photos ? photos.checkOutPhoto : emp.checkOutPhoto
               };
@@ -366,24 +444,38 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
         .catch(() => {});
     } catch (err) {
       console.error('Error fetching daily attendance:', err);
-      if (reqId === dailyReqIdRef.current) setLoading(false);
+      if (reqId !== dailyReqIdRef.current) return;
+      setLoadError(
+        hasCache
+          ? `อัปเดตข้อมูลล่าสุดไม่สำเร็จ (แสดงข้อมูลแคชเดิม): ${err.message}`
+          : `โหลดข้อมูลการลงเวลารายวันไม่สำเร็จ: ${err.message}`
+      );
+      setLoading(false);
     }
   };
 
   // 2. ดึงประวัติการเข้า-ออกงานย้อนหลังทั้งเดือน
   const fetchMonthlyHistory = async (forceRefresh = false) => {
-    const reqId = ++monthlyReqIdRef.current;
-    const shopId = selectedBranch?.id || 'default';
-    const monthKey = selectedMonth || getLocalTodayStr().slice(0, 7);
-    const cacheKey = `${shopId}_${monthKey}`;
+    const shopId = selectedBranch?.id;
+    if (!shopId) return;
 
-    if (!forceRefresh && monthlyHistoryCache[cacheKey]) {
+    const reqId = ++monthlyReqIdRef.current;
+    const monthKey =
+      typeof selectedMonth === 'string' && /^\d{4}-\d{2}$/.test(selectedMonth)
+        ? selectedMonth
+        : getLocalTodayStr().slice(0, 7);
+    const cacheKey = `${shopId}_${monthKey}`;
+    const hasCache = Boolean(monthlyHistoryCache[cacheKey]);
+
+    if (!forceRefresh && hasCache) {
       setEmployeeOptions(monthlyHistoryCache[cacheKey].employees);
       setMonthlyRecords(monthlyHistoryCache[cacheKey].records);
       setLoading(false);
     } else {
       setLoading(true);
     }
+    setLoadError('');
+    setActiveShopId(shopId);
 
     try {
       const [y, m] = monthKey.split('-').map(Number);
@@ -391,35 +483,37 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
       const endOfMonth = new Date(y, m, 0, 23, 59, 59, 999);
       const startIso = startOfMonth.toISOString();
       const endIso = endOfMonth.toISOString();
-
-      let empQuery = supabase
-        .from('users')
-        .select(EMPLOYEE_SELECT_COLS)
-        .eq('role', 'employee')
-        .eq('status', 'approved');
-      if (selectedBranch?.id) empQuery = empQuery.eq('shop_id', selectedBranch.id);
-
-      let schedQuery = supabase
-        .from('employee_schedules')
-        .select('employee_id, work_date, start_time, end_time, shift_name')
-        .gte('work_date', toLocalDateStr(startIso))
-        .lte('work_date', toLocalDateStr(endIso));
-      if (selectedBranch?.id) schedQuery = schedQuery.eq('shop_id', selectedBranch.id);
+      const lastDay = new Date(y, m, 0).getDate();
+      const monthStartStr = `${monthKey}-01`;
+      const monthEndStr = `${monthKey}-${String(lastDay).padStart(2, '0')}`;
 
       const [empRes, schedRes, timeRes] = await Promise.all([
-        empQuery,
-        schedQuery,
-        fetchTimeEntriesLight(selectedBranch?.id, startIso, endIso, true)
+        supabase
+          .from('users')
+          .select(EMPLOYEE_SELECT_COLS)
+          .eq('role', 'employee')
+          .eq('shop_id', shopId),
+        supabase
+          .from('employee_schedules')
+          .select('employee_id, work_date, start_time, end_time, shift_name, is_off_day')
+          .eq('shop_id', shopId)
+          .gte('work_date', monthStartStr)
+          .lte('work_date', monthEndStr),
+        fetchTimeEntriesLight(shopId, startIso, endIso, true)
       ]);
 
       if (reqId !== monthlyReqIdRef.current) return;
+      if (empRes.error) throw empRes.error;
+      if (schedRes.error) throw schedRes.error;
       if (timeRes.error) throw timeRes.error;
 
-      const empList = empRes.data || [];
-      setEmployeeOptions(empList);
+      const allEmps = empRes.data || [];
+      const approvedEmps = allEmps.filter((e) => e.status === 'approved');
+      setEmployeeOptions(approvedEmps);
 
+      // จับคู่ชื่อและกะจากพนักงานทุกคนในร้าน (รวมคนที่พ้นสภาพไปแล้ว กันขึ้น "ไม่ระบุชื่อ")
       const empMap = {};
-      empList.forEach((e) => {
+      allEmps.forEach((e) => {
         empMap[e.id] = e;
       });
 
@@ -436,6 +530,8 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
         ])
       );
 
+      const branchDefaultStart = normalizeTimeHHmm(selectedBranch?.default_work_start, '16:00');
+
       const mappedRecords = (timeRes.data || []).map((entry) => {
         const emp = empMap[entry.user_id] || {};
         const checkInTime = entry.created_at || entry.clock_in;
@@ -443,8 +539,15 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
         const workDate = toLocalDateStr(checkInTime);
         const daySched = schedMap[`${entry.user_id}_${workDate}`];
 
+        const fallbackStart = normalizeTimeHHmm(
+          emp.work_start,
+          normalizeTimeHHmm(emp.shops?.default_work_start, branchDefaultStart)
+        );
         const effectiveStart =
-          daySched?.start_time || emp.work_start || emp.shops?.default_work_start || '16:00';
+          daySched && daySched.is_off_day !== true
+            ? normalizeTimeHHmm(daySched.start_time, fallbackStart)
+            : fallbackStart;
+
         const lateMinutes = calculateLateMinutes(checkInTime, effectiveStart);
         const { hours, isIncomplete } = calculateEntryHours(entry);
         const prevPhotos = prevPhotoMap.get(entry.id) || {};
@@ -468,22 +571,24 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
       });
 
       monthlyHistoryCache[cacheKey] = {
-        employees: empList,
+        employees: approvedEmps,
         records: mappedRecords
       };
 
       setMonthlyRecords(mappedRecords);
       setLoading(false);
 
-      fetchMediaBackground(shopId, startIso, endIso, mappedRecords.length > 0)
+      fetchMediaBackground(shopId, startIso, endIso, mappedRecords.length > 0, forceRefresh)
         .then(([avatarMap, photoMap]) => {
           if (reqId !== monthlyReqIdRef.current) return;
+          if (!avatarMap && !photoMap) return;
+
           setMonthlyRecords((prev) => {
             const merged = prev.map((rec) => {
-              const photos = photoMap[rec.id];
+              const photos = photoMap ? photoMap[rec.id] : null;
               return {
                 ...rec,
-                empAvatar: avatarMap[rec.user_id] || rec.empAvatar || null,
+                empAvatar: avatarMap ? avatarMap[rec.user_id] || null : rec.empAvatar || null,
                 checkInPhoto: photos ? photos.checkInPhoto : rec.checkInPhoto,
                 checkOutPhoto: photos ? photos.checkOutPhoto : rec.checkOutPhoto
               };
@@ -497,16 +602,32 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
         .catch(() => {});
     } catch (err) {
       console.error('Error fetching monthly attendance history:', err);
-      if (reqId === monthlyReqIdRef.current) setLoading(false);
+      if (reqId !== monthlyReqIdRef.current) return;
+      setLoadError(
+        hasCache
+          ? `อัปเดตประวัติล่าสุดไม่สำเร็จ (แสดงข้อมูลแคชเดิม): ${err.message}`
+          : `โหลดประวัติการลงเวลาย้อนหลังไม่สำเร็จ: ${err.message}`
+      );
+      setLoading(false);
     }
   };
 
   // ดึงเวลากะจริงของพนักงานในวันที่ระบุ
   const resolveEmployeeShiftForDate = async (userId, dateStr) => {
     const shopId = selectedBranch?.id;
-    const emp = employeeOptions.find((item) => item.id === userId);
-    const fallbackStart = emp?.work_start || emp?.shops?.default_work_start || '16:00';
-    const fallbackEnd = emp?.work_end || emp?.shops?.default_work_end || '00:00';
+    const emp =
+      employeeOptions.find((item) => item.id === userId) ||
+      dailyEmployees.find((item) => item.id === userId);
+    const branchStart = normalizeTimeHHmm(selectedBranch?.default_work_start, '16:00');
+    const branchEnd = normalizeTimeHHmm(selectedBranch?.default_work_end, '00:00');
+    const fallbackStart = normalizeTimeHHmm(
+      emp?.work_start,
+      normalizeTimeHHmm(emp?.shops?.default_work_start, branchStart)
+    );
+    const fallbackEnd = normalizeTimeHHmm(
+      emp?.work_end,
+      normalizeTimeHHmm(emp?.shops?.default_work_end, branchEnd)
+    );
 
     if (!shopId || !userId || !dateStr) {
       return {
@@ -516,7 +637,8 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
       };
     }
 
-    const { data: dateSched } = await supabase
+    setActiveShopId(shopId);
+    const { data: dateSched, error } = await supabase
       .from('employee_schedules')
       .select('start_time, end_time, shift_name, is_off_day')
       .eq('shop_id', shopId)
@@ -524,16 +646,24 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
       .eq('work_date', dateStr)
       .maybeSingle();
 
+    if (error) {
+      return {
+        startTime: fallbackStart,
+        endTime: fallbackEnd,
+        shiftHint: `กะประจำ (${fallbackStart} - ${fallbackEnd} น.) • โหลดตารางกะไม่สำเร็จ`
+      };
+    }
+
     if (dateSched) {
-      if (dateSched.is_off_day) {
+      if (dateSched.is_off_day === true) {
         return {
           startTime: fallbackStart,
           endTime: fallbackEnd,
           shiftHint: `หมายเหตุ: วันที่เลือกตรงกับ "${dateSched.shift_name || 'วันหยุดตามตารางกะ'}"`
         };
       }
-      const sStart = dateSched.start_time || fallbackStart;
-      const sEnd = dateSched.end_time || fallbackEnd;
+      const sStart = normalizeTimeHHmm(dateSched.start_time, fallbackStart);
+      const sEnd = normalizeTimeHHmm(dateSched.end_time, fallbackEnd);
       return {
         startTime: sStart,
         endTime: sEnd,
@@ -572,10 +702,16 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
         : selectedMonth === todayStr.slice(0, 7)
           ? todayStr
           : `${selectedMonth}-01`;
-    const initialStart =
-      targetEmp?.effectiveStart || targetEmp?.work_start || targetEmp?.shops?.default_work_start || '16:00';
-    const initialEnd =
-      targetEmp?.effectiveEnd || targetEmp?.work_end || targetEmp?.shops?.default_work_end || '00:00';
+    const branchStart = normalizeTimeHHmm(selectedBranch?.default_work_start, '16:00');
+    const branchEnd = normalizeTimeHHmm(selectedBranch?.default_work_end, '00:00');
+    const initialStart = normalizeTimeHHmm(
+      targetEmp?.effectiveStart || targetEmp?.work_start || targetEmp?.shops?.default_work_start,
+      branchStart
+    );
+    const initialEnd = normalizeTimeHHmm(
+      targetEmp?.effectiveEnd || targetEmp?.work_end || targetEmp?.shops?.default_work_end,
+      branchEnd
+    );
 
     setEntryModal({
       open: true,
@@ -601,6 +737,7 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
     const inIso = entry.created_at || entry.clock_in;
     const outIso = entry.clock_out;
     const targetDate = workDate || toLocalDateStr(inIso) || selectedDate;
+    const branchStart = normalizeTimeHHmm(selectedBranch?.default_work_start, '16:00');
 
     setEntryModal({
       open: true,
@@ -610,8 +747,8 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
       empName,
       originalWorkDate: targetDate,
       workDate: targetDate,
-      checkInTime: toInputTime(inIso) || defaultStart || '16:00',
-      checkOutTime: toInputTime(outIso) || '',
+      checkInTime: normalizeTimeHHmm(toInputTime(inIso), normalizeTimeHHmm(defaultStart, branchStart)),
+      checkOutTime: outIso ? normalizeTimeHHmm(toInputTime(outIso), '') : '',
       shiftHint: '',
       status: entry.status === 'late' ? 'late' : 'on_time',
       adminNote: entry.admin_note || ''
@@ -634,6 +771,8 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
 
   const handleSaveEntry = async (e) => {
     e.preventDefault();
+    if (isSavingEntry) return;
+
     const shopId = selectedBranch?.id;
     if (!shopId) {
       showToast('ไม่พบรหัสสาขา กรุณาเลือกสาขาใหม่', 'error');
@@ -644,11 +783,22 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
       return;
     }
 
+    const cleanInTime = normalizeTimeHHmm(entryModal.checkInTime, '');
+    const cleanOutTime = entryModal.checkOutTime
+      ? normalizeTimeHHmm(entryModal.checkOutTime, '')
+      : '';
+
+    if (!cleanInTime) {
+      showToast('รูปแบบเวลาเข้างานไม่ถูกต้อง', 'error');
+      return;
+    }
+
     setIsSavingEntry(true);
+    setActiveShopId(shopId);
     try {
-      const checkInIso = buildLocalDateTimeIso(entryModal.workDate, entryModal.checkInTime);
-      const checkOutIso = entryModal.checkOutTime
-        ? buildLocalDateTimeIso(entryModal.workDate, entryModal.checkOutTime, entryModal.checkInTime)
+      const checkInIso = buildLocalDateTimeIso(entryModal.workDate, cleanInTime);
+      const checkOutIso = cleanOutTime
+        ? buildLocalDateTimeIso(entryModal.workDate, cleanOutTime, cleanInTime)
         : null;
 
       const shiftInfo = await resolveEmployeeShiftForDate(entryModal.userId, entryModal.workDate);
@@ -669,6 +819,14 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
         updated_at: new Date().toISOString()
       };
 
+      const isMissingAuditCol = (msg) =>
+        Boolean(
+          msg &&
+            (msg.includes('edited_by_admin') ||
+              msg.includes('admin_note') ||
+              msg.includes('updated_at'))
+        );
+
       if (entryModal.mode === 'create') {
         const insertWithAudit = {
           ...auditPayload,
@@ -678,10 +836,7 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
         };
 
         let { error } = await supabase.from('time_entries').insert([insertWithAudit]);
-        if (
-          error &&
-          (error.message?.includes('edited_by_admin') || error.message?.includes('admin_note'))
-        ) {
+        if (error && isMissingAuditCol(error.message)) {
           const retry = await supabase.from('time_entries').insert([
             {
               ...basePayload,
@@ -701,10 +856,7 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
           .eq('id', entryModal.entryId)
           .eq('shop_id', shopId);
 
-        if (
-          error &&
-          (error.message?.includes('edited_by_admin') || error.message?.includes('admin_note'))
-        ) {
+        if (error && isMissingAuditCol(error.message)) {
           const retry = await supabase
             .from('time_entries')
             .update(basePayload)
@@ -731,11 +883,12 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget?.id) return;
+    if (!deleteTarget?.id || isDeletingEntry) return;
     const shopId = selectedBranch?.id;
     if (!shopId) return;
 
     setIsDeletingEntry(true);
+    setActiveShopId(shopId);
     try {
       const { error } = await supabase
         .from('time_entries')
@@ -759,6 +912,22 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
       setIsDeletingEntry(false);
     }
   };
+
+  // รายชื่อพนักงานสำหรับตัวกรองประวัติรายเดือน (รวมพนักงานที่พ้นสภาพแต่ยังมีประวัติในเดือนนั้น)
+  const monthlyEmpFilterOptions = useMemo(() => {
+    const map = new Map();
+    employeeOptions.forEach((e) => {
+      map.set(e.id, { id: e.id, name: e.name });
+    });
+    monthlyRecords.forEach((r) => {
+      if (r.user_id && !map.has(r.user_id)) {
+        map.set(r.user_id, { id: r.user_id, name: r.empName || 'ไม่ระบุชื่อ' });
+      }
+    });
+    return Array.from(map.values()).sort((a, b) =>
+      String(a.name || '').localeCompare(String(b.name || ''), 'th')
+    );
+  }, [employeeOptions, monthlyRecords]);
 
   // กรองและนับตัวเลขแท็บแยกตามโหมด
   const dailyFiltered = useMemo(
@@ -930,7 +1099,7 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
                     <option value="all" className="text-gray-800">
                       พนักงานทุกคน
                     </option>
-                    {employeeOptions.map((e) => (
+                    {monthlyEmpFilterOptions.map((e) => (
                       <option key={e.id} value={e.id} className="text-gray-800">
                         {e.name}
                       </option>
@@ -969,6 +1138,25 @@ export default function AdminAttendanceDetails({ selectedBranch, onBack, onTabCh
 
         {/* คอนเทนเนอร์หลัก */}
         <div className="w-full max-w-7xl mx-auto p-3.5 sm:p-6 lg:p-8 space-y-4 min-w-0">
+          {loadError && (
+            <div className="bg-red-50 border border-red-200 text-red-700 rounded-2xl px-4 py-3 text-xs sm:text-sm flex items-center justify-between gap-3">
+              <div className="flex items-center space-x-2 min-w-0">
+                <AlertTriangle size={16} className="shrink-0" />
+                <span className="font-semibold break-words">{loadError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  viewMode === 'daily' ? fetchDailyAttendance(true) : fetchMonthlyHistory(true)
+                }
+                className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold flex items-center space-x-1 shrink-0 cursor-pointer transition"
+              >
+                <RefreshCw size={12} />
+                <span>ลองใหม่</span>
+              </button>
+            </div>
+          )}
+
           {viewMode === 'daily' ? (
             <DailyAttendanceTab
               loading={loading}

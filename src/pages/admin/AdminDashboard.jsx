@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { supabase, setActiveShopId } from '../../services/supabaseClient';
 import AdminAdvances from './AdminAdvances';
 import AdminEmployees from './AdminEmployees';
@@ -11,17 +11,58 @@ import { calculateLateMinutes } from './payroll/payrollHelpers';
 import {
   Store, LogOut, CheckCircle2, Clock,
   Banknote, Calendar, ChevronRight,
-  Home, Users, Calculator, Settings, Bell, BellOff, ArrowLeftRight, CalendarClock, AlertTriangle
+  Home, Users, Calculator, Settings, Bell, BellOff, ArrowLeftRight, CalendarClock,
+  AlertTriangle, AlertCircle
 } from 'lucide-react';
 
 // แคชตัวเลขสรุปหน้าแรกตามรหัสร้าน + วันที่ เพื่อให้สลับแท็บกลับมาแสดงผลได้ทันที
 const dashboardStatsCache = {};
 const NOTIF_MUTED_KEY = 'admin_notif_muted';
+const ISO_TIMESTAMP_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
 
 const getLocalTodayStr = () => {
   const now = new Date();
-  const offset = now.getTimezoneOffset() * 60000;
-  return new Date(now.getTime() - offset).toISOString().split('T')[0];
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+};
+
+const formatDisplayDate = (dateStr) => {
+  const parts = String(dateStr || '').split('-');
+  if (parts.length !== 3) return dateStr || '-';
+  return `${parts[2]}/${parts[1]}/${parts[0]}`;
+};
+
+const safeGetNotifMuted = () => {
+  try {
+    return window.localStorage.getItem(NOTIF_MUTED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+};
+
+const safeSetNotifMuted = (muted) => {
+  try {
+    if (muted) window.localStorage.setItem(NOTIF_MUTED_KEY, 'true');
+    else window.localStorage.removeItem(NOTIF_MUTED_KEY);
+  } catch {}
+};
+
+// หาก clock_in เป็น ISO timestamp (เช่น กรณีแอดมินแก้เวลาย้อนหลัง) ให้ใช้ก่อน มิฉะนั้น fallback ไป created_at
+const resolveCheckInTime = (entry) => {
+  if (
+    entry?.clock_in &&
+    ISO_TIMESTAMP_REGEX.test(String(entry.clock_in)) &&
+    !Number.isNaN(new Date(entry.clock_in).getTime())
+  ) {
+    return entry.clock_in;
+  }
+  return entry?.created_at || entry?.clock_in || null;
+};
+
+const getEntryTimestamp = (entry) => {
+  const raw = resolveCheckInTime(entry);
+  if (!raw) return 0;
+  const t = new Date(raw).getTime();
+  return Number.isNaN(t) ? 0 : t;
 };
 
 const EMPTY_STATS = {
@@ -34,178 +75,173 @@ const EMPTY_STATS = {
 };
 
 export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBranch, onLogout }) {
+  const routeShopId = selectedBranch?.id || currentUser?.shop_id || '';
+
   const [activeTab, setActiveTab] = useState('home'); // 'home', 'employees', 'payroll', 'settings'
   const [subView, setSubView] = useState(null); // null, 'advances', 'leaves', 'attendance', 'schedules'
   const [attendanceInitialFilter, setAttendanceInitialFilter] = useState('all');
   const [branchInfo, setBranchInfo] = useState(selectedBranch);
+  const [dashboardDate, setDashboardDate] = useState(getLocalTodayStr);
   const [notifEnabled, setNotifEnabled] = useState(false);
   const [showNotifModal, setShowNotifModal] = useState(false);
   const [isTogglingNotif, setIsTogglingNotif] = useState(false);
+  const [statsError, setStatsError] = useState('');
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
 
-  const initialShopId = selectedBranch?.id || currentUser?.shop_id;
-  const initialCacheKey = initialShopId ? `${initialShopId}_${getLocalTodayStr()}` : null;
-  const [stats, setStats] = useState(() =>
+  const initialCacheKey = routeShopId ? `${routeShopId}_${getLocalTodayStr()}` : null;
+  const initialStats =
     initialCacheKey && dashboardStatsCache[initialCacheKey]
       ? dashboardStatsCache[initialCacheKey]
-      : EMPTY_STATS
-  );
+      : EMPTY_STATS;
 
+  const [stats, setStats] = useState(initialStats);
+
+  const statsRef = useRef(initialStats);
   const realtimeTimerRef = useRef(null);
   const statsReqIdRef = useRef(0);
   const isFirstHomeEffectRef = useRef(true);
   const toastTimerRef = useRef(null);
+  const notifTimerRef = useRef(null);
+  const isMountedRef = useRef(true);
 
-  const showToast = (message, type = 'success') => {
+  const activeShopId = branchInfo?.id || routeShopId;
+
+  const clearNotifTimer = useCallback(() => {
+    if (notifTimerRef.current) {
+      clearTimeout(notifTimerRef.current);
+      notifTimerRef.current = null;
+    }
+  }, []);
+
+  const showToast = useCallback((message, type = 'success') => {
+    if (!isMountedRef.current) return;
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToast({ show: true, message, type });
     toastTimerRef.current = setTimeout(() => {
-      setToast({ show: false, message: '', type: 'success' });
+      if (isMountedRef.current) {
+        setToast({ show: false, message: '', type: 'success' });
+      }
     }, 3200);
-  };
+  }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (realtimeTimerRef.current) clearTimeout(realtimeTimerRef.current);
+      clearNotifTimer();
     };
-  }, []);
+  }, [clearNotifTimer]);
+
+  useEffect(() => {
+    setBranchInfo(selectedBranch);
+  }, [selectedBranch]);
+
+  // รองรับปุ่ม Escape เพื่อปิดหน้าต่างแจ้งเตือน
+  useEffect(() => {
+    if (!showNotifModal) return;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape' && !isTogglingNotif) {
+        setShowNotifModal(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showNotifModal, isTogglingNotif]);
 
   // ตรวจสอบสถานะการเปิดแจ้งเตือนบนเครื่องนี้ (เช็กทั้งสิทธิ์เบราว์เซอร์และการกดปิดในแอป)
   useEffect(() => {
-    const isMutedLocally = localStorage.getItem(NOTIF_MUTED_KEY) === 'true';
-    if (isMutedLocally) {
+    if (safeGetNotifMuted()) {
       setNotifEnabled(false);
       return;
     }
 
     window.OneSignalDeferred = window.OneSignalDeferred || [];
     window.OneSignalDeferred.push(function (OneSignal) {
-      const hasPermission = Boolean(OneSignal.Notifications?.permission);
-      const isOptedIn = OneSignal.User?.PushSubscription?.optedIn !== false;
+      if (!isMountedRef.current) return;
+      const hasPermission = Boolean(OneSignal?.Notifications?.permission);
+      const isOptedIn = OneSignal?.User?.PushSubscription?.optedIn !== false;
       setNotifEnabled(hasPermission && isOptedIn);
     });
   }, []);
 
-  // อัปเดตสาขาและผูก Realtime เฉพาะตอนเปลี่ยนสาขา (ไม่สร้าง Channel ใหม่ทุกครั้งที่สลับแท็บ)
+  // อัปเดต tag shop_id ใน OneSignal เมื่อสลับสาขาขณะเปิดแจ้งเตือนอยู่
   useEffect(() => {
-    setBranchInfo(selectedBranch);
-    const activeId = selectedBranch?.id || currentUser?.shop_id;
-    const cacheKey = activeId ? `${activeId}_${getLocalTodayStr()}` : null;
+    if (!notifEnabled || !activeShopId || safeGetNotifMuted()) return;
+    window.OneSignalDeferred = window.OneSignalDeferred || [];
+    window.OneSignalDeferred.push(async function (OneSignal) {
+      if (!isMountedRef.current) return;
+      try {
+        if (typeof OneSignal?.User?.addTags === 'function') {
+          await OneSignal.User.addTags({
+            role: 'admin',
+            shop_id: String(activeShopId),
+          });
+        }
+      } catch (err) {
+        console.error('OneSignal tag sync Error:', err);
+      }
+    });
+  }, [notifEnabled, activeShopId]);
 
-    if (activeId) {
-      setActiveShopId(activeId);
-      setStats(cacheKey && dashboardStatsCache[cacheKey] ? dashboardStatsCache[cacheKey] : EMPTY_STATS);
-    }
-    fetchDashboardStats(activeId);
+  const fetchDashboardStats = useCallback(async (shopId) => {
+    const reqId = ++statsReqIdRef.current;
 
-    const scheduleDebouncedFetch = () => {
-      if (realtimeTimerRef.current) clearTimeout(realtimeTimerRef.current);
-      realtimeTimerRef.current = setTimeout(() => {
-        fetchDashboardStats(activeId);
-      }, 400);
-    };
-
-    const filterOpt = activeId ? { filter: `shop_id=eq.${activeId}` } : {};
-
-    const channel = supabase
-      .channel(`admin_realtime_badges_${activeId || 'all'}`)
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'advances', ...filterOpt },
-        scheduleDebouncedFetch
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'leaves', ...filterOpt },
-        scheduleDebouncedFetch
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'shift_transfers', ...filterOpt },
-        scheduleDebouncedFetch
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'time_entries', ...filterOpt },
-        scheduleDebouncedFetch
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'employee_schedules', ...filterOpt },
-        scheduleDebouncedFetch
-      )
-      .subscribe();
-
-    return () => {
-      if (realtimeTimerRef.current) clearTimeout(realtimeTimerRef.current);
-      supabase.removeChannel(channel);
-    };
-  }, [selectedBranch?.id, currentUser?.shop_id]);
-
-  // รีเฟรชตัวเลขเมื่อกลับเข้ามาหน้าหลัก (ข้ามรอบ mount แรกเพื่อไม่ให้ยิงซ้ำ)
-  useEffect(() => {
-    if (isFirstHomeEffectRef.current) {
-      isFirstHomeEffectRef.current = false;
+    if (!shopId) {
+      statsRef.current = EMPTY_STATS;
+      if (isMountedRef.current) {
+        setStats(EMPTY_STATS);
+        setStatsError('');
+      }
       return;
     }
-    if (activeTab === 'home' && !subView) {
-      const activeId = branchInfo?.id || selectedBranch?.id || currentUser?.shop_id;
-      fetchDashboardStats(activeId);
-    }
-  }, [activeTab, subView]);
 
-  const fetchDashboardStats = async (overrideShopId = null) => {
-    const reqId = ++statsReqIdRef.current;
     try {
-      const shopId = overrideShopId || branchInfo?.id || selectedBranch?.id || currentUser?.shop_id;
-      if (shopId) {
-        setActiveShopId(shopId);
-      }
+      setActiveShopId(shopId);
 
       const todayStr = getLocalTodayStr();
       const [ty, tm, td] = todayStr.split('-').map(Number);
-      const startOfDay = new Date(ty, tm - 1, td, 0, 0, 0, 0);
-      const endOfDay = new Date(ty, tm - 1, td, 23, 59, 59, 999);
-      const startIso = startOfDay.toISOString();
-      const endIso = endOfDay.toISOString();
+      const startIso = new Date(ty, tm - 1, td, 0, 0, 0, 0).toISOString();
+      const endIso = new Date(ty, tm - 1, td, 23, 59, 59, 999).toISOString();
 
-      let empQuery = supabase
+      const empQuery = supabase
         .from('users')
         .select('id, work_start, is_flexible_shift, shops(default_work_start)')
         .eq('role', 'employee')
-        .eq('status', 'approved');
-      if (shopId) empQuery = empQuery.eq('shop_id', shopId);
+        .eq('status', 'approved')
+        .eq('shop_id', shopId);
 
-      let timeQuery = supabase
+      const timeQuery = supabase
         .from('time_entries')
         .select('user_id, created_at, clock_in, clock_out, status')
         .gte('created_at', startIso)
-        .lte('created_at', endIso);
-      if (shopId) timeQuery = timeQuery.eq('shop_id', shopId);
+        .lte('created_at', endIso)
+        .eq('shop_id', shopId);
 
-      let schedQuery = supabase
+      const schedQuery = supabase
         .from('employee_schedules')
         .select('employee_id, start_time, is_off_day')
-        .eq('work_date', todayStr);
-      if (shopId) schedQuery = schedQuery.eq('shop_id', shopId);
+        .eq('work_date', todayStr)
+        .eq('shop_id', shopId);
 
-      let advQuery = supabase
+      const advQuery = supabase
         .from('advances')
         .select('id', { count: 'exact', head: true })
-        .eq('status', 'pending');
-      if (shopId) advQuery = advQuery.eq('shop_id', shopId);
+        .eq('status', 'pending')
+        .eq('shop_id', shopId);
 
-      let leaveQuery = supabase
+      const leaveQuery = supabase
         .from('leaves')
         .select('id', { count: 'exact', head: true })
-        .eq('status', 'pending');
-      if (shopId) leaveQuery = leaveQuery.eq('shop_id', shopId);
+        .eq('status', 'pending')
+        .eq('shop_id', shopId);
 
-      let transferQuery = supabase
+      const transferQuery = supabase
         .from('shift_transfers')
         .select('id', { count: 'exact', head: true })
-        .eq('status', 'pending');
-      if (shopId) transferQuery = transferQuery.eq('shop_id', shopId);
+        .eq('status', 'pending')
+        .eq('shop_id', shopId);
 
       // ยิงทั้ง 6 คำสั่งพร้อมกันในรอบเดียว
       const [empRes, timeRes, schedRes, advRes, leaveRes, transferRes] = await Promise.all([
@@ -217,136 +253,260 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
         transferQuery,
       ]);
 
-      if (reqId !== statsReqIdRef.current) return;
+      if (!isMountedRef.current || reqId !== statsReqIdRef.current) return;
       if (empRes.error) throw empRes.error;
       if (timeRes.error) throw timeRes.error;
+
+      const partialErrors = [];
+      if (schedRes.error) partialErrors.push('ตารางกะ');
+      if (advRes.error) partialErrors.push('คำขอเบิกเงิน');
+      if (leaveRes.error) partialErrors.push('คำขอลางาน');
+      if (transferRes.error) partialErrors.push('คำขอสลับกะ');
+
+      if (partialErrors.length > 0) {
+        console.error('Partial dashboard stats errors:', {
+          sched: schedRes.error,
+          adv: advRes.error,
+          leave: leaveRes.error,
+          transfer: transferRes.error,
+        });
+      }
 
       const empList = empRes.data || [];
       const timeEntries = timeRes.data || [];
       const daySchedules = schedRes.data || [];
 
+      // จัดกลุ่มด้วย Map เพื่อความแม่นยำและไม่ต้องค้นหาซ้ำแบบ O(n*m)
+      const entriesByEmp = new Map();
+      timeEntries.forEach((entry) => {
+        if (!entry?.user_id) return;
+        const list = entriesByEmp.get(entry.user_id);
+        if (list) list.push(entry);
+        else entriesByEmp.set(entry.user_id, [entry]);
+      });
+
+      const schedByEmp = new Map();
+      daySchedules.forEach((sched) => {
+        if (sched?.employee_id) schedByEmp.set(sched.employee_id, sched);
+      });
+
       let presentToday = 0;
-      let lateToday = 0;
+      let computedLateToday = 0;
 
       empList.forEach((emp) => {
-        const empEntries = timeEntries
-          .filter((e) => e.user_id === emp.id)
-          .sort(
-            (a, b) =>
-              new Date(b.created_at || b.clock_in || 0) -
-              new Date(a.created_at || a.clock_in || 0)
-          );
+        const empEntries = entriesByEmp.get(emp.id);
+        if (!empEntries || empEntries.length === 0) return;
+
+        empEntries.sort((a, b) => getEntryTimestamp(b) - getEntryTimestamp(a));
         const entry = empEntries.find((e) => e.clock_out) || empEntries[0];
         if (!entry) return;
 
         presentToday += 1;
 
-        const customSched = daySchedules.find((s) => s.employee_id === emp.id);
-        let effectiveStart = emp.work_start || emp.shops?.default_work_start || '16:00';
-        if (customSched && !customSched.is_off_day && customSched.start_time) {
+        if (schedRes.error) return;
+
+        const customSched = schedByEmp.get(emp.id);
+        // มาช่วยงานวันหยุดไม่นับว่ามาสาย
+        if (customSched?.is_off_day) return;
+
+        const shopObj = Array.isArray(emp.shops) ? emp.shops[0] : emp.shops;
+        let effectiveStart = null;
+        if (customSched?.start_time) {
           effectiveStart = customSched.start_time;
+        } else if (!emp.is_flexible_shift) {
+          effectiveStart = emp.work_start || shopObj?.default_work_start || '16:00';
         }
 
-        const checkInTime = entry.created_at || entry.clock_in;
-        if (checkInTime && effectiveStart && effectiveStart.includes(':')) {
-          if (calculateLateMinutes(checkInTime, effectiveStart) > 0) {
-            lateToday += 1;
+        // พนักงานกะยืดหยุ่นที่ไม่มีตารางกะกำหนดเวลาของวันนี้ ไม่นับว่ามาสาย
+        if (!effectiveStart) return;
+
+        const checkInTime = resolveCheckInTime(entry);
+        if (checkInTime && typeof effectiveStart === 'string' && effectiveStart.includes(':')) {
+          if (Number(calculateLateMinutes(checkInTime, effectiveStart)) > 0) {
+            computedLateToday += 1;
           }
         } else if (entry.status === 'late') {
-          lateToday += 1;
+          computedLateToday += 1;
         }
       });
 
+      const prev = statsRef.current || EMPTY_STATS;
       const nextStats = {
         totalEmployees: empList.length,
         presentToday,
-        lateToday,
-        pendingAdvances: advRes.count || 0,
-        pendingLeaves: leaveRes.count || 0,
-        pendingTransfers: transferRes.count || 0,
+        lateToday: schedRes.error ? prev.lateToday : computedLateToday,
+        pendingAdvances: advRes.error ? prev.pendingAdvances : advRes.count || 0,
+        pendingLeaves: leaveRes.error ? prev.pendingLeaves : leaveRes.count || 0,
+        pendingTransfers: transferRes.error ? prev.pendingTransfers : transferRes.count || 0,
       };
 
-      if (shopId) {
-        dashboardStatsCache[`${shopId}_${todayStr}`] = nextStats;
-      }
+      statsRef.current = nextStats;
+      setDashboardDate(todayStr);
       setStats(nextStats);
+
+      if (partialErrors.length === 0) {
+        dashboardStatsCache[`${shopId}_${todayStr}`] = nextStats;
+        setStatsError('');
+      } else {
+        setStatsError(`อัปเดตข้อมูลบางส่วนไม่สำเร็จ (${partialErrors.join(', ')}) แสดงค่าล่าสุดที่มีอยู่`);
+      }
     } catch (err) {
+      if (!isMountedRef.current || reqId !== statsReqIdRef.current) return;
       console.error('Error fetching stats:', err);
+      setStatsError(
+        `โหลดสรุปข้อมูลหน้าแรกไม่สำเร็จ (${err?.message || 'ไม่สามารถเชื่อมต่อฐานข้อมูลได้'})`
+      );
     }
-  };
+  }, []);
+
+  // อัปเดตสาขาและผูก Realtime เฉพาะตอนเปลี่ยนสาขา (ไม่สร้าง Channel ใหม่ทุกครั้งที่สลับแท็บ)
+  useEffect(() => {
+    const todayStr = getLocalTodayStr();
+    setDashboardDate(todayStr);
+    setStatsError('');
+
+    if (!routeShopId) {
+      statsRef.current = EMPTY_STATS;
+      setStats(EMPTY_STATS);
+      return;
+    }
+
+    const cacheKey = `${routeShopId}_${todayStr}`;
+    const cached = dashboardStatsCache[cacheKey] || EMPTY_STATS;
+    statsRef.current = cached;
+    setActiveShopId(routeShopId);
+    setStats(cached);
+
+    fetchDashboardStats(routeShopId);
+
+    const scheduleDebouncedFetch = () => {
+      if (realtimeTimerRef.current) clearTimeout(realtimeTimerRef.current);
+      realtimeTimerRef.current = setTimeout(() => {
+        fetchDashboardStats(routeShopId);
+      }, 400);
+    };
+
+    const filterOpt = { filter: `shop_id=eq.${routeShopId}` };
+
+    const channel = supabase
+      .channel(`admin_realtime_badges_${routeShopId}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'advances', ...filterOpt }, scheduleDebouncedFetch)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'leaves', ...filterOpt }, scheduleDebouncedFetch)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'shift_transfers', ...filterOpt }, scheduleDebouncedFetch)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'time_entries', ...filterOpt }, scheduleDebouncedFetch)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'employee_schedules', ...filterOpt }, scheduleDebouncedFetch)
+      .subscribe();
+
+    return () => {
+      statsReqIdRef.current += 1;
+      if (realtimeTimerRef.current) clearTimeout(realtimeTimerRef.current);
+      supabase.removeChannel(channel);
+    };
+  }, [routeShopId, fetchDashboardStats]);
+
+  // รีเฟรชตัวเลขเมื่อกลับเข้ามาหน้าหลัก (ข้ามรอบ mount แรกเพื่อไม่ให้ยิงซ้ำ)
+  useEffect(() => {
+    if (isFirstHomeEffectRef.current) {
+      isFirstHomeEffectRef.current = false;
+      return;
+    }
+    if (activeTab === 'home' && !subView && activeShopId) {
+      fetchDashboardStats(activeShopId);
+    }
+  }, [activeTab, subView, activeShopId, fetchDashboardStats]);
 
   // ยืนยันการเปิด / ปิดการแจ้งเตือนจากหน้าต่าง Modal
   const handleConfirmToggleNotifications = () => {
     if (isTogglingNotif) return;
     setIsTogglingNotif(true);
+    clearNotifTimer();
 
     // กรณีกำลังเปิดอยู่ -> ยืนยันปิดการแจ้งเตือน
     if (notifEnabled) {
-      localStorage.setItem(NOTIF_MUTED_KEY, 'true');
+      safeSetNotifMuted(true);
       setNotifEnabled(false);
       setShowNotifModal(false);
       showToast('ปิดการแจ้งเตือนบนเครื่องนี้เรียบร้อยแล้ว', 'success');
 
+      // เผื่อกรณี OneSignal SDK ถูกบล็อกหรือไม่ตอบกลับ
+      notifTimerRef.current = setTimeout(() => {
+        if (isMountedRef.current) setIsTogglingNotif(false);
+      }, 4000);
+
       window.OneSignalDeferred = window.OneSignalDeferred || [];
       window.OneSignalDeferred.push(async function (OneSignal) {
+        clearNotifTimer();
         try {
-          if (typeof OneSignal.User?.removeTags === 'function') {
+          if (typeof OneSignal?.User?.removeTags === 'function') {
             await OneSignal.User.removeTags(['role', 'shop_id']);
           }
-          if (typeof OneSignal.User?.PushSubscription?.optOut === 'function') {
+          if (typeof OneSignal?.User?.PushSubscription?.optOut === 'function') {
             await OneSignal.User.PushSubscription.optOut();
           }
         } catch (err) {
           console.error('OneSignal optOut Error:', err);
         } finally {
-          setIsTogglingNotif(false);
+          if (isMountedRef.current) setIsTogglingNotif(false);
         }
       });
-
-      setTimeout(() => setIsTogglingNotif(false), 800);
       return;
     }
 
     // กรณีกำลังปิดอยู่ -> ยืนยันเปิดการแจ้งเตือน
+    // เผื่อกรณี OneSignal SDK โหลดไม่ขึ้น/ถูกบล็อก (จะถูกยกเลิกทันทีเมื่อ SDK ตอบกลับ)
+    notifTimerRef.current = setTimeout(() => {
+      if (!isMountedRef.current) return;
+      setIsTogglingNotif(false);
+      setShowNotifModal(false);
+      showToast('ไม่สามารถเชื่อมต่อบริการแจ้งเตือนได้ กรุณาลองใหม่อีกครั้ง', 'error');
+    }, 10000);
+
     window.OneSignalDeferred = window.OneSignalDeferred || [];
     window.OneSignalDeferred.push(async function (OneSignal) {
+      clearNotifTimer();
+      if (!isMountedRef.current) return;
       try {
+        if (!OneSignal?.Notifications?.requestPermission) {
+          throw new Error('OneSignal unavailable');
+        }
         await OneSignal.Notifications.requestPermission();
+        if (!isMountedRef.current) return;
+
         if (OneSignal.Notifications.permission) {
           if (typeof OneSignal.User?.PushSubscription?.optIn === 'function') {
             await OneSignal.User.PushSubscription.optIn();
           }
-          await OneSignal.User.addTags({
-            role: 'admin',
-            shop_id: String(branchInfo?.id || selectedBranch?.id || 'all'),
-          });
-          localStorage.removeItem(NOTIF_MUTED_KEY);
-          setNotifEnabled(true);
-          setShowNotifModal(false);
-          showToast('เปิดรับการแจ้งเตือนบนเครื่องนี้เรียบร้อยแล้ว', 'success');
+          if (typeof OneSignal.User?.addTags === 'function') {
+            await OneSignal.User.addTags({
+              role: 'admin',
+              shop_id: String(activeShopId || 'all'),
+            });
+          }
+          safeSetNotifMuted(false);
+          if (isMountedRef.current) {
+            setNotifEnabled(true);
+            setShowNotifModal(false);
+            showToast('เปิดรับการแจ้งเตือนบนเครื่องนี้เรียบร้อยแล้ว', 'success');
+          }
         } else {
           setShowNotifModal(false);
           showToast('กรุณากด "อนุญาต (Allow)" ในการตั้งค่าเพื่อรับการแจ้งเตือน', 'error');
         }
       } catch (err) {
         console.error('OneSignal Error:', err);
-        setShowNotifModal(false);
-        showToast('ไม่สามารถเปิดแจ้งเตือนได้ กรุณาเปิดผ่านไอคอนแอปบนหน้าจอโฮม', 'error');
+        if (isMountedRef.current) {
+          setShowNotifModal(false);
+          showToast('ไม่สามารถเปิดแจ้งเตือนได้ กรุณาเปิดผ่านไอคอนแอปบนหน้าจอโฮม', 'error');
+        }
       } finally {
-        setIsTogglingNotif(false);
+        if (isMountedRef.current) setIsTogglingNotif(false);
       }
     });
-
-    setTimeout(() => {
-      setIsTogglingNotif(false);
-      setShowNotifModal(false);
-    }, 1500);
   };
 
-  const shopName = branchInfo?.shop_name || selectedBranch?.shop_name || 'ร้านตัวอย่าง สาขา1';
-
-  const today = new Date();
-  const formattedDate = `${String(today.getDate()).padStart(2, '0')}/${String(today.getMonth() + 1).padStart(2, '0')}/${today.getFullYear()}`;
+  const rawShopName = branchInfo?.shop_name || selectedBranch?.shop_name || 'สาขาหลัก';
+  const shopDisplayName = rawShopName.startsWith('ร้าน') ? rawShopName : `ร้าน${rawShopName}`;
+  const formattedDate = formatDisplayDate(dashboardDate);
 
   const handleOpenAttendance = (filter) => {
     setAttendanceInitialFilter(filter);
@@ -449,7 +609,11 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
             toast.type === 'success' ? 'bg-emerald-900 text-white border border-emerald-500/40' : 'bg-red-600 text-white'
           }`}
         >
-          {toast.type === 'success' ? <CheckCircle2 size={16} className="shrink-0" /> : <AlertTriangle size={16} className="shrink-0" />}
+          {toast.type === 'success' ? (
+            <CheckCircle2 size={16} className="shrink-0" />
+          ) : (
+            <AlertTriangle size={16} className="shrink-0" />
+          )}
           <span>{toast.message}</span>
         </div>
       )}
@@ -495,7 +659,7 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
                 type="button"
                 disabled={isTogglingNotif}
                 onClick={() => setShowNotifModal(false)}
-                className="flex-1 py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-2xl text-xs cursor-pointer"
+                className="flex-1 py-2.5 bg-gray-100 hover:bg-gray-200 disabled:opacity-60 text-gray-700 font-bold rounded-2xl text-xs cursor-pointer"
               >
                 ยกเลิก
               </button>
@@ -503,7 +667,7 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
                 type="button"
                 disabled={isTogglingNotif}
                 onClick={handleConfirmToggleNotifications}
-                className={`flex-1 py-2.5 text-white font-bold rounded-2xl text-xs shadow-sm cursor-pointer disabled:bg-gray-400 ${
+                className={`flex-1 py-2.5 text-white font-bold rounded-2xl text-xs shadow-sm cursor-pointer disabled:bg-gray-400 disabled:cursor-not-allowed ${
                   notifEnabled
                     ? 'bg-amber-600 hover:bg-amber-700'
                     : 'bg-[#15803d] hover:bg-emerald-800'
@@ -522,7 +686,6 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
 
       {/* Scrollable Main Content Area */}
       <div className="flex-1 pb-24 w-full">
-
         {/* Header สีเขียวทรงโค้ง ขยายเต็มหน้าจอ 100% */}
         <div className="bg-[#15803d] px-4 py-5 sm:px-6 sm:py-6 lg:px-8 text-white rounded-b-[28px] sm:rounded-b-[36px] shadow-md sticky top-0 z-20 w-full">
           <div className="w-full max-w-7xl mx-auto">
@@ -534,7 +697,7 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
                 </div>
                 <div className="min-w-0 flex-1 text-left">
                   <h1 className="font-extrabold text-white text-base sm:text-lg lg:text-xl leading-tight truncate text-left">
-                    ร้าน{shopName}
+                    {shopDisplayName}
                   </h1>
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1">
                     <p className="text-xs text-emerald-100 font-light whitespace-nowrap">
@@ -559,6 +722,7 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
                 <button
                   type="button"
                   onClick={() => setShowNotifModal(true)}
+                  aria-label={notifEnabled ? 'ตั้งค่าการแจ้งเตือน (เปิดอยู่)' : 'ตั้งค่าการแจ้งเตือน (ปิดอยู่)'}
                   title={notifEnabled ? 'แจ้งเตือนเปิดอยู่ (แตะเพื่อตั้งค่า)' : 'ปิดแจ้งเตือนอยู่ (แตะเพื่อตั้งค่า)'}
                   className={`relative w-10 h-10 sm:w-auto sm:h-11 sm:px-4 rounded-2xl flex items-center justify-center sm:space-x-2 text-xs font-bold transition backdrop-blur-sm cursor-pointer active:scale-95 ${
                     notifEnabled
@@ -582,6 +746,7 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
                 <button
                   type="button"
                   onClick={onLogout}
+                  aria-label="ออกจากระบบ"
                   title="ออกจากระบบ"
                   className="w-10 h-10 sm:w-11 sm:h-11 bg-white/10 hover:bg-white/20 rounded-2xl flex items-center justify-center transition backdrop-blur-sm cursor-pointer shrink-0"
                 >
@@ -602,6 +767,24 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
         {/* TAB 1: หน้าแรก (Dashboard Content เต็มพื้นที่ Responsive) */}
         {activeTab === 'home' && (
           <div className="w-full max-w-7xl mx-auto p-4 sm:p-6 lg:p-8 space-y-6">
+            {/* แจ้งเตือนเมื่อโหลดสถิติไม่ครบหรือล้มเหลว */}
+            {statsError && (
+              <div className="bg-red-50 border border-red-200 text-red-900 rounded-2xl p-3.5 text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 text-left">
+                <div className="flex items-start space-x-2">
+                  <AlertCircle size={17} className="text-red-600 shrink-0 mt-0.5" />
+                  <p className="font-semibold leading-snug">{statsError}</p>
+                </div>
+                {activeShopId && (
+                  <button
+                    type="button"
+                    onClick={() => fetchDashboardStats(activeShopId)}
+                    className="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-xl text-xs shrink-0 transition cursor-pointer"
+                  >
+                    ลองโหลดใหม่
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* การ์ดสรุปยอด 2 บล็อก */}
             <div className="grid grid-cols-2 gap-3.5 sm:gap-5 lg:gap-6">
@@ -730,7 +913,6 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
                 </div>
               </div>
             </div>
-
           </div>
         )}
       </div>
@@ -789,7 +971,6 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
           <span className="text-[10px] mt-0.5">ตั้งค่า</span>
         </button>
       </div>
-
     </div>
   );
 }

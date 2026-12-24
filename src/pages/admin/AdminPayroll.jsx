@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { supabase, setActiveShopId } from '../../services/supabaseClient';
 import {
   ArrowLeft, Calendar, ChevronDown, CheckCircle2,
@@ -28,6 +28,17 @@ const payrollCache = {};
 // แคชรูปโปรไฟล์แยกตามรหัสร้าน (เปลี่ยนเดือน/งวด ไม่ต้องโหลดรูปซ้ำ)
 const avatarCacheByShop = {};
 
+// ล้างแคชงวดอื่นของร้านเดียวกันเมื่อมีการจ่ายเงินหรือแก้ OT กันข้อมูลทับซ้อน/ยอดเก่าค้าง
+const clearShopPayrollCache = (shopId, keepCacheKey = '') => {
+  if (!shopId) return;
+  const prefix = `${shopId}_`;
+  Object.keys(payrollCache).forEach((key) => {
+    if (key.startsWith(prefix) && key !== keepCacheKey) {
+      delete payrollCache[key];
+    }
+  });
+};
+
 // อ่านและจำรอบการจ่ายเงินล่าสุดแยกตามร้าน (ไม่จำรอบกำหนดเองเพื่อกันเผลอใช้วันที่เก่า)
 const getAdminPeriodStorageKey = (shopId) => `payroll_last_period_admin_${shopId || 'default'}`;
 
@@ -56,10 +67,12 @@ const compressSlipImage = (file, maxWidth = 800, quality = 0.75) =>
     reader.onload = (event) => {
       const img = new window.Image();
       img.onload = () => {
-        const scale = Math.min(1, maxWidth / img.width);
+        const w = img.width || 1;
+        const h = img.height || 1;
+        const scale = Math.min(1, maxWidth / w);
         const canvas = document.createElement('canvas');
-        canvas.width = Math.round(img.width * scale);
-        canvas.height = Math.round(img.height * scale);
+        canvas.width = Math.max(1, Math.round(w * scale));
+        canvas.height = Math.max(1, Math.round(h * scale));
         const ctx = canvas.getContext('2d');
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         resolve(canvas.toDataURL('image/jpeg', quality));
@@ -103,12 +116,17 @@ const getPrevMonthStr = (dateStr) => {
 
 export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
   const currentShopId = selectedBranch?.id || '';
+  const defaultBranchStart = selectedBranch?.default_work_start || '16:00';
+
+  const latestLoadIdRef = useRef(0);
+  const activeModalEmpIdRef = useRef('');
 
   const [employees, setEmployees] = useState([]);
   const [filterType, setFilterType] = useState('full_time'); // 'full_time' | 'part_time'
   const [paymentStatusFilter, setPaymentStatusFilter] = useState('all'); // 'all' | 'pending' | 'paid' | 'covered'
   const [paymentMethodFilter, setPaymentMethodFilter] = useState('all'); // 'all' | 'transfer' | 'cash'
   const [loading, setLoading] = useState(() => Boolean(readSavedAdminPeriod(currentShopId)));
+  const [loadError, setLoadError] = useState('');
 
   const [selectedMonth, setSelectedMonth] = useState(() => {
     const now = new Date();
@@ -168,6 +186,17 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
   const [selectedPaymentMethod, setSelectedPaymentMethod] = useState('transfer'); // 'transfer' | 'cash'
 
   useEffect(() => {
+    setShowPayslipModal(false);
+    setSelectedEmp(null);
+    activeModalEmpIdRef.current = '';
+    setShowReportModal(false);
+    setPreviewSlipData(null);
+    setOtModalEmp(null);
+    setShowPeriodDropdown(false);
+    setLoadError('');
+  }, [currentShopId]);
+
+  useEffect(() => {
     if (!otFeedback || otFeedback.type === 'error') return;
     const timer = setTimeout(() => setOtFeedback(null), 4000);
     return () => clearTimeout(timer);
@@ -185,32 +214,34 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
   };
 
   const handleMonthChange = (newMonth) => {
+    if (!newMonth || !/^\d{4}-(0[1-9]|1[0-2])$/.test(newMonth)) return;
     setSelectedMonth(newMonth);
-    if (newMonth) {
-      const [y, m] = newMonth.split('-').map(Number);
-      const lastDay = new Date(y, m, 0).getDate();
-      setCustomStart(`${newMonth}-01`);
-      setCustomEnd(`${newMonth}-${String(lastDay).padStart(2, '0')}`);
-    }
+    const [y, m] = newMonth.split('-').map(Number);
+    const lastDay = new Date(y, m, 0).getDate();
+    setCustomStart(`${newMonth}-01`);
+    setCustomEnd(`${newMonth}-${String(lastDay).padStart(2, '0')}`);
   };
 
   const getActivePeriodKey = () => {
     if (selectedPeriod === 'custom') {
-      return `custom_${customStart}_${customEnd}`;
+      const s = customStart && customEnd && customStart > customEnd ? customEnd : customStart;
+      const e = customStart && customEnd && customStart > customEnd ? customStart : customEnd;
+      return `custom_${s}_${e}`;
     }
     return selectedPeriod;
   };
 
   const getDateRange = () => {
     if (selectedPeriod === 'custom') {
-      const [sy, sm, sd] = (customStart || `${selectedMonth}-01`).split('-').map(Number);
-      const [ey, em, ed] = (customEnd || `${selectedMonth}-01`).split('-').map(Number);
-      let start = new Date(sy, sm - 1, sd, 0, 0, 0);
-      let end = new Date(ey, em - 1, ed, 23, 59, 59);
+      const fallback = `${selectedMonth}-01`;
+      const [sy, sm, sd] = (customStart || fallback).split('-').map(Number);
+      const [ey, em, ed] = (customEnd || fallback).split('-').map(Number);
+      let start = new Date(sy, sm - 1, sd, 0, 0, 0, 0);
+      let end = new Date(ey, em - 1, ed, 23, 59, 59, 999);
       if (start > end) {
         const temp = start;
-        start = new Date(end.getFullYear(), end.getMonth(), end.getDate(), 0, 0, 0);
-        end = new Date(temp.getFullYear(), temp.getMonth(), temp.getDate(), 23, 59, 59);
+        start = new Date(end.getFullYear(), end.getMonth(), end.getDate(), 0, 0, 0, 0);
+        end = new Date(temp.getFullYear(), temp.getMonth(), temp.getDate(), 23, 59, 59, 999);
       }
       return { start, end };
     }
@@ -219,23 +250,23 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
     const [year, monthNum] = selectedMonth.split('-').map(Number);
     const monthIndex = monthNum - 1;
 
-    let start = new Date(year, monthIndex, 1, 0, 0, 0);
-    let end = new Date(year, monthIndex + 1, 0, 23, 59, 59);
+    let start = new Date(year, monthIndex, 1, 0, 0, 0, 0);
+    let end = new Date(year, monthIndex + 1, 0, 23, 59, 59, 999);
 
     if (selectedPeriod === 'half1') {
-      end = new Date(year, monthIndex, 15, 23, 59, 59);
+      end = new Date(year, monthIndex, 15, 23, 59, 59, 999);
     } else if (selectedPeriod === 'half2') {
-      start = new Date(year, monthIndex, 16, 0, 0, 0);
+      start = new Date(year, monthIndex, 16, 0, 0, 0, 0);
     } else if (selectedPeriod === 'week1') {
-      end = new Date(year, monthIndex, 7, 23, 59, 59);
+      end = new Date(year, monthIndex, 7, 23, 59, 59, 999);
     } else if (selectedPeriod === 'week2') {
-      start = new Date(year, monthIndex, 8, 0, 0, 0);
-      end = new Date(year, monthIndex, 14, 23, 59, 59);
+      start = new Date(year, monthIndex, 8, 0, 0, 0, 0);
+      end = new Date(year, monthIndex, 14, 23, 59, 59, 999);
     } else if (selectedPeriod === 'week3') {
-      start = new Date(year, monthIndex, 15, 0, 0, 0);
-      end = new Date(year, monthIndex, 21, 23, 59, 59);
+      start = new Date(year, monthIndex, 15, 0, 0, 0, 0);
+      end = new Date(year, monthIndex, 21, 23, 59, 59, 999);
     } else if (selectedPeriod === 'week4') {
-      start = new Date(year, monthIndex, 22, 0, 0, 0);
+      start = new Date(year, monthIndex, 22, 0, 0, 0, 0);
     }
 
     return { start, end };
@@ -246,33 +277,37 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
       setEmployees([]);
       setPaidRecords({});
       setPayrollCoverageByEmp({});
+      setLoadError('');
       setLoading(false);
-      if (selectedBranch?.id) {
-        setActiveShopId(selectedBranch.id);
+      if (currentShopId) {
+        setActiveShopId(currentShopId);
       }
       return;
     }
     if (selectedPeriod === 'custom' && (!customStart || !customEnd)) return;
-    if (selectedBranch?.id) {
-      setActiveShopId(selectedBranch.id);
+    if (currentShopId) {
+      setActiveShopId(currentShopId);
     }
     loadAllPayrollData();
-  }, [selectedBranch, selectedMonth, selectedPeriod, customStart, customEnd]);
+  }, [currentShopId, defaultBranchStart, selectedMonth, selectedPeriod, customStart, customEnd]);
 
   // ดึงข้อมูลทั้งหมดพร้อมกันในรอบเดียว (ตรวจรายการจ่ายแบบช่วงวันที่ทับซ้อนทั้งเดือน + ตัดรูป Base64 ออกเพื่อความเร็ว)
   const loadAllPayrollData = async () => {
-    if (!selectedBranch?.id) {
+    if (!currentShopId) {
       setEmployees([]);
       setPaidRecords({});
       setPayrollCoverageByEmp({});
+      setLoadError('');
       setLoading(false);
       return;
     }
 
-    const shopId = selectedBranch.id;
+    const reqId = ++latestLoadIdRef.current;
+    const shopId = currentShopId;
     const periodKey = getActivePeriodKey();
     const cacheKey = `${shopId}_${selectedMonth}_${periodKey}`;
 
+    setLoadError('');
     if (payrollCache[cacheKey]) {
       setEmployees(payrollCache[cacheKey].employees);
       setPaidRecords(payrollCache[cacheKey].paidRecords);
@@ -337,6 +372,9 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
       ]);
 
       if (empRes.error) throw empRes.error;
+      if (schedRes.error) throw schedRes.error;
+      if (timeRes.error) throw timeRes.error;
+      if (advRes.error) throw advRes.error;
 
       // ตรวจสอบความพร้อมของตาราง ot_entries
       let otRows = [];
@@ -369,7 +407,6 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
         if (isMissingColError) {
           let fallbackPaid = null;
 
-          // กรณีขาด payment_method อย่างเดียว ลองดึงแบบมี ot_amount
           if (!errMsg.includes('ot_amount')) {
             nextPayrollMethodReady = false;
             fallbackPaid = await supabase
@@ -380,7 +417,6 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
               .order('created_at', { ascending: false });
           }
 
-          // กรณีขาด ot_amount อย่างเดียว ลองดึงแบบมี payment_method
           if ((!fallbackPaid || fallbackPaid.error) && !errMsg.includes('payment_method')) {
             nextPayrollOtReady = false;
             nextPayrollMethodReady = true;
@@ -392,7 +428,6 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
               .order('created_at', { ascending: false });
           }
 
-          // กรณีขาดทั้ง 2 คอลัมน์ หรือลองแล้วติด error อีก -> ถอยกลับไปคอลัมน์พื้นฐาน
           if (!fallbackPaid || fallbackPaid.error) {
             nextPayrollOtReady = false;
             nextPayrollMethodReady = false;
@@ -420,6 +455,9 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
       } else {
         paidRows = paidRes.data || [];
       }
+
+      // ถ้ามีคำขอใหม่กว่าถูกยิงไปแล้ว ให้ทิ้งผลลัพธ์นี้กันข้อมูลทับกัน
+      if (reqId !== latestLoadIdRef.current) return;
 
       setOtTableReady(nextOtTableReady);
       setPayrollOtColReady(nextPayrollOtReady);
@@ -462,25 +500,34 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
         const entries = entriesByUser[emp.id] || [];
         const advances = advancesByUser[emp.id] || [];
         const otEntries = otByUser[emp.id] || [];
-        const daysWorked = entries.length;
 
+        const uniqueWorkDates = new Set();
         let totalLateMinutes = 0;
         let rawHoursWorked = 0;
         let incompleteShifts = 0;
+        let invalidShifts = 0;
 
         entries.forEach((entry) => {
           const clockInStr = entry.clock_in || entry.created_at;
           const workDate = toLocalDateStr(clockInStr);
+          if (workDate) uniqueWorkDates.add(workDate);
+
           const daySched = scheduleMap[`${emp.id}_${workDate}`];
-          const effectiveStart = daySched?.start_time || emp.work_start || '16:00';
+          const isOffDay = Boolean(daySched?.is_off_day);
+          const effectiveStart = daySched?.start_time || emp.work_start || defaultBranchStart;
 
-          totalLateMinutes += calculateLateMinutes(clockInStr, effectiveStart);
+          if (!isOffDay) {
+            totalLateMinutes += calculateLateMinutes(clockInStr, effectiveStart);
+          }
 
-          const { hours, isIncomplete } = calculateEntryHours(entry);
+          const { hours, isIncomplete, isInvalidRange } = calculateEntryHours(entry);
           rawHoursWorked += hours;
           if (isIncomplete) incompleteShifts += 1;
+          if (isInvalidRange) invalidShifts += 1;
         });
 
+        // นับวันทำงานจากวันที่ไม่ซ้ำกัน เพื่อป้องกันการจ่ายเบิ้ลพนักงานรายวันหากมีรายการลงเวลาซ้ำวันเดียวกัน
+        const daysWorked = uniqueWorkDates.size;
         const hoursWorked = Number(rawHoursWorked.toFixed(2));
         const approvedAdvancesCount = advances.length;
         const totalAdvances = advances.reduce((sum, item) => sum + Number(item.amount || 0), 0);
@@ -504,6 +551,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
           daysWorked,
           hoursWorked,
           incompleteShifts,
+          invalidShifts,
           lateMinutes: totalLateMinutes,
           latePenalty,
           grossSalary: gross,
@@ -572,6 +620,8 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
             avatarCacheByShop[shopId] = avatarMap;
 
             if (Object.keys(avatarMap).length === 0) return;
+            if (reqId !== latestLoadIdRef.current) return;
+
             setEmployees((prev) => {
               const merged = prev.map((emp) =>
                 avatarMap[emp.id] ? { ...emp, avatar_url: avatarMap[emp.id] } : emp
@@ -585,7 +635,11 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
           .catch(() => {});
       }
     } catch (err) {
+      if (reqId !== latestLoadIdRef.current) return;
       console.error('Error calculating payroll:', err);
+      setLoadError(
+        `โหลดข้อมูลเงินเดือนไม่สำเร็จ (${err?.message || 'ไม่สามารถเชื่อมต่อฐานข้อมูลได้'}) กรุณากดลองโหลดใหม่อีกครั้ง`
+      );
       setLoading(false);
     }
   };
@@ -615,7 +669,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
   // อัปเดตรายการ OT ใน state & cache ทั้งหน้าหลัก, Modal สลิป และ Modal OT ทันที
   const syncEmpOtUpdate = (empId, updater) => {
     const periodKey = getActivePeriodKey();
-    const cacheKey = `${selectedBranch?.id}_${selectedMonth}_${periodKey}`;
+    const cacheKey = `${currentShopId}_${selectedMonth}_${periodKey}`;
 
     setEmployees((prev) => {
       const nextList = prev.map((emp) => {
@@ -627,6 +681,9 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
       }
       return nextList;
     });
+
+    // ล้างแคชงวดอื่นของร้านนี้กันยอด OT ค้างเป็นค่าเก่าเมื่อสลับงวด
+    clearShopPayrollCache(currentShopId, cacheKey);
 
     setOtModalEmp((prev) =>
       prev && prev.id === empId
@@ -644,7 +701,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
   // บันทึกรายการค่า OT ลงฐานข้อมูล
   const handleAddOtEntry = async (e) => {
     e.preventDefault();
-    if (savingOt || !otModalEmp || !selectedBranch?.id) return;
+    if (savingOt || !otModalEmp || !currentShopId || paidRecords[otModalEmp.id]) return;
     if (!otTableReady) {
       setOtFeedback({
         type: 'error',
@@ -665,13 +722,13 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
 
     setSavingOt(true);
     setOtFeedback(null);
-    setActiveShopId(selectedBranch.id);
+    setActiveShopId(currentShopId);
     try {
       const { data, error } = await supabase
         .from('ot_entries')
         .insert([
           {
-            shop_id: selectedBranch.id,
+            shop_id: currentShopId,
             user_id: otModalEmp.id,
             ot_date: otFormDate,
             amount: Number(parsedAmount.toFixed(2)),
@@ -699,6 +756,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
         });
         showToast(`เพิ่มค่า OT ฿${Number(data.amount).toFixed(2)} ให้ ${otModalEmp.name} เรียบร้อยแล้ว`);
       } else {
+        clearShopPayrollCache(currentShopId, `${currentShopId}_${selectedMonth}_${getActivePeriodKey()}`);
         setOtFeedback({
           type: 'info',
           text: `บันทึกค่า OT ฿${Number(data.amount).toFixed(2)} วันที่ ${formatThaiDate(otFormDate)} แล้ว (จะแสดงยอดเมื่อเปิดรอบวันที่ที่ครอบคลุมวันนั้น)`
@@ -716,20 +774,20 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
 
   // ลบรายการค่า OT
   const handleDeleteOtEntry = async (entry) => {
-    if (!otModalEmp || !selectedBranch?.id || !entry?.id) return;
+    if (!otModalEmp || !currentShopId || !entry?.id || paidRecords[otModalEmp.id]) return;
     if (!window.confirm(`ยืนยันลบค่า OT วันที่ ${formatThaiDate(entry.ot_date)} จำนวน ฿${Number(entry.amount).toFixed(2)} ?`)) {
       return;
     }
 
     setDeletingOtId(entry.id);
     setOtFeedback(null);
-    setActiveShopId(selectedBranch.id);
+    setActiveShopId(currentShopId);
     try {
       const { error } = await supabase
         .from('ot_entries')
         .delete()
         .eq('id', entry.id)
-        .eq('shop_id', selectedBranch.id);
+        .eq('shop_id', currentShopId);
 
       if (error) throw error;
 
@@ -749,6 +807,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
 
   // ดึง QR Code และสลิป/รูปหลักฐานเฉพาะของพนักงานที่กดเปิด Modal
   const handleOpenModal = async (emp) => {
+    activeModalEmpIdRef.current = emp.id;
     setSelectedEmp(emp);
     const paidInfo = paidRecords[emp.id];
     setSelectedPaymentMethod(paidInfo?.paymentMethod || 'transfer');
@@ -756,36 +815,45 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
     setShowPayslipModal(true);
 
     try {
+      const targetEmpId = emp.id;
       const promises = [];
       if (!emp.qr_code_url) {
         promises.push(
           supabase
             .from('users')
             .select('qr_code_url')
-            .eq('id', emp.id)
+            .eq('id', targetEmpId)
             .single()
             .then(({ data }) => {
-              if (data?.qr_code_url) {
-                setSelectedEmp((prev) => (prev && prev.id === emp.id ? { ...prev, qr_code_url: data.qr_code_url } : prev));
+              if (data?.qr_code_url && activeModalEmpIdRef.current === targetEmpId) {
+                setSelectedEmp((prev) =>
+                  prev && prev.id === targetEmpId ? { ...prev, qr_code_url: data.qr_code_url } : prev
+                );
               }
             })
         );
       }
       if (paidInfo?.id && !paidInfo.transferSlip) {
+        const targetPaidId = paidInfo.id;
         promises.push(
           supabase
             .from('payrolls')
             .select('transfer_slip_url')
-            .eq('id', paidInfo.id)
+            .eq('id', targetPaidId)
             .single()
             .then(({ data }) => {
-              if (data?.transfer_slip_url) {
+              if (!data?.transfer_slip_url) return;
+              if (activeModalEmpIdRef.current === targetEmpId) {
                 setTransferSlip(data.transfer_slip_url);
-                setPaidRecords((prev) => ({
-                  ...prev,
-                  [emp.id]: { ...prev[emp.id], transferSlip: data.transfer_slip_url }
-                }));
               }
+              setPaidRecords((prev) =>
+                prev[targetEmpId] && prev[targetEmpId].id === targetPaidId
+                  ? {
+                      ...prev,
+                      [targetEmpId]: { ...prev[targetEmpId], transferSlip: data.transfer_slip_url }
+                    }
+                  : prev
+              );
             })
         );
       }
@@ -793,6 +861,11 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
     } catch (err) {
       console.error('Error loading slip details:', err);
     }
+  };
+
+  const handleClosePayslipModal = () => {
+    activeModalEmpIdRef.current = '';
+    setShowPayslipModal(false);
   };
 
   // เปิดหน้าต่างแสดงตัวอย่างรูปสลิปเงินเดือนรายบุคคลก่อนบันทึก
@@ -833,7 +906,11 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
   };
 
   const handleConfirmPayment = async () => {
-    if (!selectedEmp || !selectedBranch?.id) return;
+    if (isSaving || !selectedEmp || !currentShopId) return;
+    if (paidRecords[selectedEmp.id]) {
+      alert('พนักงานคนนี้ถูกบันทึกจ่ายเงินในรอบนี้เรียบร้อยแล้ว');
+      return;
+    }
     if (!payrollOtColReady) {
       alert('กรุณารันคำสั่ง SQL เพิ่มคอลัมน์ ot_amount ในตาราง payrolls ก่อนกดยืนยันจ่ายเงิน');
       return;
@@ -844,7 +921,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
     }
 
     setIsSaving(true);
-    setActiveShopId(selectedBranch.id);
+    setActiveShopId(currentShopId);
 
     try {
       const periodKey = getActivePeriodKey();
@@ -852,7 +929,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
       const methodToSave = selectedPaymentMethod === 'cash' ? 'cash' : 'transfer';
       const payload = {
         user_id: selectedEmp.id,
-        shop_id: selectedBranch.id,
+        shop_id: currentShopId,
         month: selectedMonth,
         period: periodKey,
         gross_amount: selectedEmp.grossSalary,
@@ -872,6 +949,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
         .insert([payload])
         .select('id, created_at');
       if (error) throw error;
+      if (!data || !data[0]) throw new Error('ไม่ได้รับข้อมูลยืนยันจากฐานข้อมูล');
 
       const updatedPaid = {
         ...paidRecords,
@@ -918,13 +996,15 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
       setPaidRecords(updatedPaid);
       setPayrollCoverageByEmp(updatedCoverage);
 
-      const cacheKey = `${selectedBranch.id}_${selectedMonth}_${periodKey}`;
+      const cacheKey = `${currentShopId}_${selectedMonth}_${periodKey}`;
       if (payrollCache[cacheKey]) {
         payrollCache[cacheKey].paidRecords = updatedPaid;
         payrollCache[cacheKey].payrollCoverageByEmp = updatedCoverage;
       }
+      // ล้างแคชงวดอื่นของร้านนี้กันสถานะจ่ายซ้ำ/ทับซ้อนไม่อัปเดตเมื่อสลับไปดูงวดเต็มเดือนหรือครึ่งเดือน
+      clearShopPayrollCache(currentShopId, cacheKey);
 
-      setShowPayslipModal(false);
+      handleClosePayslipModal();
       showToast(
         methodToSave === 'cash'
           ? 'บันทึกการจ่ายเงินสดเรียบร้อยแล้ว'
@@ -1074,35 +1154,41 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
                 </button>
 
                 {showPeriodDropdown && (
-                  <div className="absolute top-12 right-0 left-0 sm:left-auto sm:w-80 bg-[#1b4332] text-white rounded-2xl shadow-2xl z-30 border border-emerald-500/40 py-1.5 text-xs sm:text-sm font-medium max-h-72 overflow-y-auto text-left">
-                    {PAYROLL_PERIOD_OPTIONS.map((opt, idx) => {
-                      const showGroupHeader =
-                        idx === 0 || PAYROLL_PERIOD_OPTIONS[idx - 1].group !== opt.group;
-                      return (
-                        <React.Fragment key={opt.key}>
-                          {showGroupHeader && (
-                            <div className="px-3.5 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-emerald-300/80 border-t border-emerald-700/50 first:border-t-0">
-                              {opt.group}
-                            </div>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedPeriod(opt.key);
-                              setShowPeriodDropdown(false);
-                            }}
-                            className={`w-full text-left px-3.5 py-2 transition cursor-pointer ${
-                              selectedPeriod === opt.key
-                                ? 'bg-[#2d6a4f] font-bold text-white'
-                                : 'text-emerald-100 hover:bg-[#2d6a4f]/50'
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        </React.Fragment>
-                      );
-                    })}
-                  </div>
+                  <>
+                    <div
+                      className="fixed inset-0 z-20"
+                      onClick={() => setShowPeriodDropdown(false)}
+                    />
+                    <div className="absolute top-12 right-0 left-0 sm:left-auto sm:w-80 bg-[#1b4332] text-white rounded-2xl shadow-2xl z-30 border border-emerald-500/40 py-1.5 text-xs sm:text-sm font-medium max-h-72 overflow-y-auto text-left">
+                      {PAYROLL_PERIOD_OPTIONS.map((opt, idx) => {
+                        const showGroupHeader =
+                          idx === 0 || PAYROLL_PERIOD_OPTIONS[idx - 1].group !== opt.group;
+                        return (
+                          <React.Fragment key={opt.key}>
+                            {showGroupHeader && (
+                              <div className="px-3.5 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-emerald-300/80 border-t border-emerald-700/50 first:border-t-0">
+                                {opt.group}
+                              </div>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedPeriod(opt.key);
+                                setShowPeriodDropdown(false);
+                              }}
+                              className={`w-full text-left px-3.5 py-2 transition cursor-pointer ${
+                                selectedPeriod === opt.key
+                                  ? 'bg-[#2d6a4f] font-bold text-white'
+                                  : 'text-emerald-100 hover:bg-[#2d6a4f]/50'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          </React.Fragment>
+                        );
+                      })}
+                    </div>
+                  </>
                 )}
               </div>
             </div>
@@ -1115,8 +1201,9 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
                     type="date"
                     value={customStart}
                     onChange={(e) => {
+                      if (!e.target.value) return;
                       setCustomStart(e.target.value);
-                      if (e.target.value) setSelectedMonth(e.target.value.slice(0, 7));
+                      setSelectedMonth(e.target.value.slice(0, 7));
                     }}
                     className="w-full min-w-0 box-border px-2.5 py-1.5 rounded-xl bg-white text-gray-800 font-mono font-bold text-xs focus:outline-none"
                   />
@@ -1126,7 +1213,10 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
                   <input
                     type="date"
                     value={customEnd}
-                    onChange={(e) => setCustomEnd(e.target.value)}
+                    onChange={(e) => {
+                      if (!e.target.value) return;
+                      setCustomEnd(e.target.value);
+                    }}
                     className="w-full min-w-0 box-border px-2.5 py-1.5 rounded-xl bg-white text-gray-800 font-mono font-bold text-xs focus:outline-none"
                   />
                 </div>
@@ -1152,6 +1242,25 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
             <div className="p-3.5 bg-emerald-100 border border-emerald-300 text-[#15803d] rounded-2xl text-xs sm:text-sm font-bold flex items-center space-x-2 shadow-sm">
               <CheckCircle2 size={18} className="shrink-0" />
               <span>{toastMessage}</span>
+            </div>
+          )}
+
+          {loadError && (
+            <div className="bg-red-50 border border-red-300 text-red-900 rounded-2xl p-3.5 text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 text-left">
+              <div className="flex items-start space-x-2">
+                <AlertCircle size={17} className="text-red-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">พบปัญหาการโหลดข้อมูล</p>
+                  <p className="text-red-800 mt-0.5">{loadError}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={loadAllPayrollData}
+                className="px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white font-bold rounded-xl text-xs shrink-0 transition cursor-pointer"
+              >
+                ลองโหลดใหม่
+              </button>
             </div>
           )}
 
@@ -1392,8 +1501,11 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
                       const isCovered = !isPaid && cov?.status === 'covered';
                       const isPartial = !isPaid && cov?.status === 'partial';
 
-                      const netShow = isPaid ? paidData.finalNet : emp.netSalary;
+                      const grossShow = isPaid ? Number(paidData.grossAmount ?? 0) : Number(emp.grossSalary || 0);
+                      const lateShow = isPaid ? Number(paidData.latePenalty ?? 0) : Number(emp.latePenalty || 0);
+                      const advanceShow = isPaid ? Number(paidData.advanceDeduction ?? 0) : Number(emp.advanceDeduction || 0);
                       const otShow = isPaid ? Number(paidData.otAmount || 0) : Number(emp.otAmount || 0);
+                      const netShow = isPaid ? Number(paidData.finalNet || 0) : Number(emp.netSalary || 0);
                       const otCount = emp.otEntries?.length || 0;
                       const isEmpPartTime = emp.employment_type === 'part_time';
 
@@ -1464,6 +1576,11 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
                                       • มี {emp.incompleteShifts} กะที่ยังไม่ลงเวลาออกงาน
                                     </p>
                                   )}
+                                  {isEmpPartTime && emp.invalidShifts > 0 && (
+                                    <p className="text-[10px] text-red-600 font-semibold mt-0.5">
+                                      • มี {emp.invalidShifts} กะที่เวลาออกน้อยกว่าเวลาเข้า กรุณาตรวจสอบ
+                                    </p>
+                                  )}
                                 </div>
                               </div>
 
@@ -1492,33 +1609,33 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
                                 <span className="text-gray-400">
                                   ค่าจ้างรวม{' '}
                                   <span className="text-[10px] sm:text-xs">
-                                    ({isEmpPartTime ? `ชม.ละ ฿${emp.salary_rate}` : `วันละ ฿${emp.salary_rate}`})
+                                    ({isEmpPartTime ? `ชม.ละ ฿${emp.salary_rate || 0}` : `วันละ ฿${emp.salary_rate || 0}`})
                                   </span>
                                 </span>
-                                <span className="font-semibold text-gray-700">฿{emp.grossSalary.toFixed(2)}</span>
+                                <span className="font-semibold text-gray-700">฿{grossShow.toFixed(2)}</span>
                               </div>
 
                               {otShow > 0 && (
                                 <div className="flex justify-between text-teal-700 font-medium">
                                   <span>
                                     ค่าล่วงเวลา (OT)
-                                    {otCount > 0 ? ` (${otCount} รายการ)` : ''}
+                                    {!isPaid && otCount > 0 ? ` (${otCount} รายการ)` : ''}
                                   </span>
                                   <span className="font-mono font-bold">+฿{otShow.toFixed(2)}</span>
                                 </div>
                               )}
 
-                              {emp.latePenalty > 0 && (
+                              {lateShow > 0 && (
                                 <div className="flex justify-between text-red-600 font-medium">
-                                  <span>หักมาสาย ({emp.lateMinutes} นาที)</span>
-                                  <span>-฿{emp.latePenalty.toFixed(2)}</span>
+                                  <span>หักมาสาย{!isPaid ? ` (${emp.lateMinutes} นาที)` : ''}</span>
+                                  <span>-฿{lateShow.toFixed(2)}</span>
                                 </div>
                               )}
 
-                              {emp.advanceDeduction > 0 && (
+                              {advanceShow > 0 && (
                                 <div className="flex justify-between text-orange-600 font-medium">
                                   <span>หักเบิกล่วงหน้า (อนุมัติแล้ว)</span>
-                                  <span>-฿{emp.advanceDeduction.toFixed(2)}</span>
+                                  <span>-฿{advanceShow.toFixed(2)}</span>
                                 </div>
                               )}
                             </div>
@@ -1555,7 +1672,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
                                       className="flex items-center justify-between gap-2 bg-white/80 rounded-xl px-2 py-1 border border-black/5"
                                     >
                                       <span className="truncate font-medium text-gray-800">
-                                        • {rec.periodLabel}{' '}
+                                        {rec.periodLabel}{' '}
                                         <span
                                           className={`font-bold ${
                                             recIsCash ? 'text-blue-700' : 'text-emerald-700'
@@ -1666,7 +1783,7 @@ export default function AdminPayroll({ selectedBranch, onBack, onTabChange }) {
       {/* Modal 1: สลิปและยืนยันจ่ายเงิน */}
       <PayrollPayslipModal
         isOpen={showPayslipModal}
-        onClose={() => setShowPayslipModal(false)}
+        onClose={handleClosePayslipModal}
         selectedEmp={selectedEmp}
         paidData={selectedEmp ? paidRecords[selectedEmp.id] : null}
         overlapInfo={selectedEmp ? payrollCoverageByEmp[selectedEmp.id] || null : null}

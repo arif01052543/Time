@@ -2,7 +2,27 @@ import React from 'react';
 import {
   CheckCircle2, Camera, AlertTriangle, ChevronDown, ArrowUp, Edit3, Trash2
 } from 'lucide-react';
-import { formatTime, formatThaiDate, groupRecordsByDate } from './attendanceHelpers';
+import {
+  formatTime,
+  formatThaiDate,
+  groupRecordsByDate,
+  getLocalTodayStr
+} from './attendanceHelpers';
+
+const formatHHmm = (val) => {
+  if (typeof val !== 'string' || !val.includes(':')) return '--:--';
+  return val.trim().slice(0, 5);
+};
+
+const getLocalDateFromIso = (isoStr) => {
+  if (!isoStr) return '';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
 
 export default function MonthlyAttendanceTab({
   loading,
@@ -17,30 +37,33 @@ export default function MonthlyAttendanceTab({
   onOpenEdit,
   onSelectDelete
 }) {
-  const groupedByDate = groupRecordsByDate(visibleRecords);
+  const safeFiltered = Array.isArray(filteredRecords) ? filteredRecords : [];
+  const safeVisible = Array.isArray(visibleRecords) ? visibleRecords : [];
+  const groupedByDate = groupRecordsByDate(safeVisible);
+  const todayStr = getLocalTodayStr();
 
   const filterTabs = [
     {
       key: 'all',
       label: 'ทั้งหมด',
-      count: counts.all,
+      count: counts?.all ?? 0,
       activeClass: 'bg-emerald-50 text-[#15803d] border border-emerald-200/60'
     },
     {
       key: 'present',
       label: 'ตรงเวลา',
-      count: counts.present,
+      count: counts?.present ?? 0,
       activeClass: 'bg-emerald-100 text-emerald-800 border border-emerald-300/60'
     },
     {
       key: 'late',
       label: 'มาสาย',
-      count: counts.late,
+      count: counts?.late ?? 0,
       activeClass: 'bg-orange-100 text-orange-800 border border-orange-300/60'
     }
   ];
 
-  const renderPhotoAndStatus = (rec, includeEditDelete = false) => (
+  const renderPhotoAndStatus = (rec, displayName, checkOutDateStr, includeEditDelete = false) => (
     <>
       {rec.checkInPhoto && (
         <button
@@ -48,7 +71,7 @@ export default function MonthlyAttendanceTab({
           onClick={() =>
             onPreviewPhoto({
               url: rec.checkInPhoto,
-              title: `รูปเข้างาน • ${rec.empName}`,
+              title: `รูปเข้างาน • ${displayName}`,
               subtitle: `${formatThaiDate(rec.workDate)} • เวลา ${formatTime(rec.checkInTime)} น.`
             })
           }
@@ -65,8 +88,8 @@ export default function MonthlyAttendanceTab({
           onClick={() =>
             onPreviewPhoto({
               url: rec.checkOutPhoto,
-              title: `รูปออกงาน • ${rec.empName}`,
-              subtitle: `${formatThaiDate(rec.workDate)} • เวลา ${formatTime(rec.checkOutTime)} น.`
+              title: `รูปออกงาน • ${displayName}`,
+              subtitle: `${formatThaiDate(checkOutDateStr || rec.workDate)} • เวลา ${formatTime(rec.checkOutTime)} น.`
             })
           }
           title="ดูรูปออกงาน"
@@ -96,7 +119,7 @@ export default function MonthlyAttendanceTab({
               onOpenEdit({
                 entry: rec,
                 userId: rec.user_id,
-                empName: rec.empName,
+                empName: displayName,
                 workDate: rec.workDate,
                 defaultStart: rec.shiftStart
               })
@@ -111,7 +134,7 @@ export default function MonthlyAttendanceTab({
             onClick={() =>
               onSelectDelete({
                 id: rec.id,
-                empName: rec.empName,
+                empName: displayName,
                 workDate: rec.workDate,
                 checkInTime: rec.checkInTime
               })
@@ -152,7 +175,7 @@ export default function MonthlyAttendanceTab({
           <div className="text-center py-12 text-xs sm:text-sm text-gray-400">
             กำลังโหลดประวัติการลงเวลา...
           </div>
-        ) : filteredRecords.length === 0 ? (
+        ) : safeFiltered.length === 0 ? (
           <div className="text-center py-16 text-xs sm:text-sm text-gray-400 bg-white rounded-3xl border border-gray-100 p-8 shadow-sm">
             ไม่พบประวัติการลงเวลาตามเงื่อนไขที่เลือก
           </div>
@@ -160,7 +183,7 @@ export default function MonthlyAttendanceTab({
           <>
             <div className="flex justify-between items-center gap-2 px-1 text-xs text-gray-500 font-medium">
               <span>
-                แสดง {visibleRecords.length} จาก {filteredRecords.length} รายการ
+                แสดง {safeVisible.length} จาก {safeFiltered.length} รายการ
               </span>
               <span className="shrink-0">เรียงจากล่าสุด</span>
             </div>
@@ -170,7 +193,7 @@ export default function MonthlyAttendanceTab({
                 {/* หัวข้อวันที่คั่นแต่ละวัน */}
                 <div className="flex items-center justify-between gap-2 px-2">
                   <span className="text-xs font-extrabold text-emerald-800 bg-emerald-100/80 px-3 py-1 rounded-full">
-                    {formatThaiDate(dateKey)}
+                    {dateKey === 'unknown' ? 'ไม่ระบุวันที่' : formatThaiDate(dateKey)}
                   </span>
                   <span className="text-xs text-gray-400 font-medium shrink-0">
                     {dayRecords.length} รายการ
@@ -181,6 +204,21 @@ export default function MonthlyAttendanceTab({
                 <div className="bg-white rounded-2xl border border-gray-100 shadow-sm divide-y divide-gray-100 overflow-hidden">
                   {dayRecords.map((rec) => {
                     const displayName = rec.empName || 'ไม่ระบุชื่อ';
+                    const checkOutDateStr = getLocalDateFromIso(rec.checkOutTime);
+                    const isOvernightOut = Boolean(
+                      checkOutDateStr &&
+                        rec.workDate &&
+                        rec.workDate !== 'unknown' &&
+                        checkOutDateStr > rec.workDate
+                    );
+                    const isPastRecord = Boolean(
+                      rec.workDate && rec.workDate !== 'unknown' && rec.workDate < todayStr
+                    );
+                    const showHours =
+                      !rec.isIncomplete &&
+                      rec.checkOutTime &&
+                      Number.isFinite(Number(rec.hoursWorked));
+
                     return (
                       <div
                         key={rec.id}
@@ -209,7 +247,7 @@ export default function MonthlyAttendanceTab({
                                     {displayName}
                                   </h4>
                                   <span className="text-[11px] text-gray-400 whitespace-nowrap">
-                                    (กะ {rec.shiftStart})
+                                    (กะ {formatHHmm(rec.shiftStart)})
                                   </span>
                                   {rec.edited_by_admin && (
                                     <span className="px-1.5 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 rounded text-[9px] font-bold whitespace-nowrap">
@@ -261,16 +299,23 @@ export default function MonthlyAttendanceTab({
                                     {formatTime(rec.checkInTime)}
                                   </span>
                                   <span className="text-gray-300">–</span>
-                                  <span
-                                    className={
-                                      rec.checkOutTime
-                                        ? 'font-bold text-gray-700 whitespace-nowrap'
-                                        : 'text-amber-600 font-sans text-[11px] font-semibold whitespace-nowrap'
-                                    }
-                                  >
-                                    {rec.checkOutTime ? formatTime(rec.checkOutTime) : 'ยังไม่ลงเวลาออก'}
-                                  </span>
-                                  {!rec.isIncomplete && (
+                                  {rec.checkOutTime ? (
+                                    <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                                      <span className="font-bold text-gray-700">
+                                        {formatTime(rec.checkOutTime)}
+                                      </span>
+                                      {isOvernightOut && (
+                                        <span className="font-sans text-[9px] font-bold px-1 py-0.25 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                          +1 วัน
+                                        </span>
+                                      )}
+                                    </span>
+                                  ) : (
+                                    <span className="text-amber-600 font-sans text-[11px] font-semibold whitespace-nowrap">
+                                      {isPastRecord ? 'ลืมลงเวลาออก' : 'ยังไม่ลงเวลาออก'}
+                                    </span>
+                                  )}
+                                  {showHours && (
                                     <span className="text-gray-400 font-sans text-[11px] whitespace-nowrap">
                                       • {rec.hoursWorked} ชม.
                                     </span>
@@ -278,7 +323,7 @@ export default function MonthlyAttendanceTab({
                                 </div>
 
                                 <div className="flex items-center space-x-1.5 shrink-0 sm:hidden">
-                                  {renderPhotoAndStatus(rec, false)}
+                                  {renderPhotoAndStatus(rec, displayName, checkOutDateStr, false)}
                                 </div>
                               </div>
 
@@ -292,7 +337,7 @@ export default function MonthlyAttendanceTab({
 
                           {/* ฝั่งขวาเฉพาะแท็บเล็ตและคอม */}
                           <div className="hidden sm:flex items-center space-x-1.5 shrink-0">
-                            {renderPhotoAndStatus(rec, true)}
+                            {renderPhotoAndStatus(rec, displayName, checkOutDateStr, true)}
                           </div>
                         </div>
                       </div>
@@ -315,7 +360,7 @@ export default function MonthlyAttendanceTab({
             )}
 
             {/* ปุ่มกลับขึ้นด้านบน */}
-            {visibleRecords.length > 8 && (
+            {safeVisible.length > 8 && (
               <button
                 type="button"
                 onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}

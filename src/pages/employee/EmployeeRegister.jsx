@@ -1,9 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { supabase, setActiveShopId } from '../../services/supabaseClient';
-import { 
-  ArrowLeft, User, CreditCard, QrCode, 
+import {
+  ArrowLeft, User, CreditCard, QrCode,
   CheckCircle2, UserPlus, Upload, Clock, LogIn, Store, Lock, Search
 } from 'lucide-react';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // ยิงคำสั่ง Supabase ซ้ำอัตโนมัติกรณีสัญญาณเน็ตบนมือถือ/iOS สะดุดชั่วขณะ
 const runWithRetry = async (fn, retries = 2, delayMs = 600) => {
@@ -33,24 +35,39 @@ const runWithRetry = async (fn, retries = 2, delayMs = 600) => {
 };
 
 // บีบอัดรูปภาพก่อนแปลงเป็น Base64 ป้องกันไฟล์ใหญ่จากกล้องมือถือจนส่งไม่ผ่าน
-const compressImageFile = (file, maxWidth = 540, quality = 0.8) =>
+const compressImageFile = (file, maxWidth = 540, quality = 0.8, maxBytes = 480000) =>
   new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = (event) => {
       const img = new window.Image();
       img.onload = () => {
-        const scale = Math.min(1, maxWidth / img.width);
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(img.width * scale);
-        canvas.height = Math.round(img.height * scale);
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL('image/jpeg', quality));
+        let width = Math.min(img.width, maxWidth);
+        let q = quality;
+        let dataUrl = '';
+
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const scale = width / img.width;
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          dataUrl = canvas.toDataURL('image/jpeg', q);
+          if (dataUrl.length <= maxBytes) break;
+          width = Math.round(width * 0.78);
+          q = Math.max(0.5, q - 0.12);
+        }
+
+        if (dataUrl.length > maxBytes) {
+          reject(new Error('ไฟล์รูปมีขนาดใหญ่เกินไป กรุณาเลือกรูปอื่น'));
+          return;
+        }
+        resolve(dataUrl);
       };
-      img.onerror = reject;
+      img.onerror = () => reject(new Error('ไม่สามารถอ่านไฟล์รูปภาพนี้ได้'));
       img.src = event.target.result;
     };
-    reader.onerror = reject;
+    reader.onerror = () => reject(new Error('ไม่สามารถเปิดไฟล์รูปภาพนี้ได้'));
     reader.readAsDataURL(file);
   });
 
@@ -64,6 +81,7 @@ const formatFriendlyError = (err) => {
 
 export default function EmployeeRegister({ initialShopId, onBack, onRegisterSuccess }) {
   const [lockedShop, setLockedShop] = useState(null);
+  const [isShopFromLink, setIsShopFromLink] = useState(false);
   const [shopCodeInput, setShopCodeInput] = useState('');
   const [shopLoading, setShopLoading] = useState(false);
   const [shopError, setShopError] = useState('');
@@ -84,24 +102,32 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
     avatar_url: ''
   });
 
-  // ตรวจสอบ shop_id จาก props หรือ URL (?shop=...)
+  const latestShopReqRef = useRef(0);
+
   useEffect(() => {
+    setActiveShopId('');
     const params = new URLSearchParams(window.location.search);
     const targetShopId = initialShopId || params.get('shop');
     if (targetShopId) {
       fetchSingleShop(targetShopId, true);
     }
+    return () => {
+      latestShopReqRef.current += 1;
+    };
   }, [initialShopId]);
 
-  // ดึงข้อมูลเฉพาะร้านเดียวตาม ID (รองรับทั้งรหัสเพียวๆ และลิงก์เต็ม)
+  // ดึงข้อมูลเฉพาะร้านเดียวผ่าน RPC (รองรับทั้งรหัสเพียวๆ และลิงก์เต็ม)
   const fetchSingleShop = async (shopIdToFind, isFromLink = false) => {
     let cleanId = String(shopIdToFind || '').trim();
-    
-    // ถ้าพนักงานเอาลิงก์เต็มมาวางในช่อง ให้ดึงเฉพาะค่าหลัง ?shop=
+
     if (cleanId.includes('shop=')) {
-      const match = cleanId.match(/[?&]shop=([^&]+)/);
+      const match = cleanId.match(/[?&]shop=([^&#]+)/);
       if (match && match[1]) {
-        cleanId = match[1].trim();
+        try {
+          cleanId = decodeURIComponent(match[1]).trim();
+        } catch {
+          cleanId = match[1].trim();
+        }
       }
     }
 
@@ -110,61 +136,92 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
       return;
     }
 
+    if (!UUID_REGEX.test(cleanId)) {
+      setLockedShop(null);
+      setFormData((prev) => ({ ...prev, shop_id: '' }));
+      setShopError(
+        isFromLink
+          ? 'ลิงก์สมัครไม่ถูกต้อง กรุณาตรวจสอบลิงก์กับเจ้าของร้านอีกครั้ง'
+          : 'รูปแบบรหัสร้านไม่ถูกต้อง กรุณาคัดลอกรหัสร้านจากเจ้าของร้านอีกครั้ง'
+      );
+      return;
+    }
+
+    const reqId = ++latestShopReqRef.current;
     setShopLoading(true);
     setShopError('');
-    setActiveShopId(cleanId);
     try {
       const { data, error } = await runWithRetry(() =>
-        supabase
-          .from('shops')
-          .select('id, shop_name, default_flexible_shift, default_work_start, default_work_end, default_off_day')
-          .eq('id', cleanId)
-          .single()
+        supabase.rpc('lookup_shop_for_register', { p_shop_id: cleanId })
       );
 
+      if (reqId !== latestShopReqRef.current) return;
+
       if (error || !data) {
-        setActiveShopId('');
         setLockedShop(null);
-        setFormData(prev => ({ ...prev, shop_id: '' }));
+        setFormData((prev) => ({ ...prev, shop_id: '' }));
         setShopError(
-          isFromLink
+          error
+            ? formatFriendlyError(error)
+            : isFromLink
             ? 'ลิงก์สมัครไม่ถูกต้อง หรือไม่พบร้านค้านี้ในระบบ'
             : 'ไม่พบรหัสร้านนี้ กรุณาตรวจสอบกับเจ้าของร้านอีกครั้ง'
         );
         return;
       }
 
+      if (data.is_available === false) {
+        setLockedShop(null);
+        setFormData((prev) => ({ ...prev, shop_id: '' }));
+        setShopError('ร้านค้านี้ถูกระงับการใช้งานหรือหมดอายุแล้ว กรุณาติดต่อเจ้าของร้าน');
+        return;
+      }
+
       setLockedShop(data);
-      setFormData(prev => ({ ...prev, shop_id: data.id }));
+      setIsShopFromLink(isFromLink);
+      setFormData((prev) => ({ ...prev, shop_id: data.id }));
     } catch (err) {
-      setActiveShopId('');
+      if (reqId !== latestShopReqRef.current) return;
       setLockedShop(null);
-      setFormData(prev => ({ ...prev, shop_id: '' }));
-      const msg = String(err?.message || '');
-      setShopError(
-        msg.includes('Load failed') || msg.includes('Failed to fetch')
-          ? 'สัญญาณอินเทอร์เน็ตขัดข้อง กรุณากดตรวจสอบร้านอีกครั้ง'
-          : 'ไม่พบรหัสร้านนี้ในระบบ'
-      );
+      setFormData((prev) => ({ ...prev, shop_id: '' }));
+      setShopError(formatFriendlyError(err) || 'ไม่พบรหัสร้านนี้ในระบบ');
     } finally {
-      setShopLoading(false);
+      if (reqId === latestShopReqRef.current) {
+        setShopLoading(false);
+      }
     }
+  };
+
+  const handleChangeShop = () => {
+    setLockedShop(null);
+    setIsShopFromLink(false);
+    setShopError('');
+    setFormData((prev) => ({ ...prev, shop_id: '' }));
   };
 
   const handleFileUpload = async (e, fieldName) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+
+    if (!file.type || !file.type.startsWith('image/')) {
+      alert('กรุณาเลือกไฟล์รูปภาพเท่านั้น');
+      return;
+    }
+
+    if (file.size > 15 * 1024 * 1024) {
+      alert('ไฟล์รูปภาพมีขนาดใหญ่เกิน 15 MB กรุณาเลือกรูปอื่น');
+      return;
+    }
+
     try {
       // QR Code เก็บความคมชัดสูงกว่าเล็กน้อย (640px) ส่วนรูปโปรไฟล์ย่อที่ 480px
       const targetWidth = fieldName === 'qr_code_url' ? 640 : 480;
-      const compressedDataUrl = await compressImageFile(file, targetWidth, 0.82);
-      setFormData(prev => ({ ...prev, [fieldName]: compressedDataUrl }));
-    } catch {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setFormData(prev => ({ ...prev, [fieldName]: reader.result }));
-      };
-      reader.readAsDataURL(file);
+      const maxBytes = fieldName === 'qr_code_url' ? 680000 : 480000;
+      const compressedDataUrl = await compressImageFile(file, targetWidth, 0.82, maxBytes);
+      setFormData((prev) => ({ ...prev, [fieldName]: compressedDataUrl }));
+    } catch (err) {
+      alert(err?.message || 'ไม่สามารถประมวลผลรูปภาพได้ กรุณาเลือกรูปอื่น');
     }
   };
 
@@ -177,6 +234,13 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
       return;
     }
 
+    const cleanName = formData.name.trim();
+    if (!cleanName) {
+      alert('กรุณากรอกชื่อ - นามสกุล');
+      return;
+    }
+
+    const cleanPosition = formData.position.trim() || 'พนักงานทั่วไป';
     const cleanPhone = formData.pin_code.replace(/\D/g, '');
     if (cleanPhone.length < 9 || cleanPhone.length > 10) {
       alert('กรุณากรอกเบอร์โทรศัพท์ให้ถูกต้อง (9-10 หลัก)');
@@ -184,52 +248,22 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
     }
 
     setLoading(true);
-    setActiveShopId(lockedShop.id);
     try {
-      // เช็กเบอร์โทรศัพท์ซ้ำทั้งระบบ เพื่อกันล็อกอินชนกันข้ามร้าน
-      const { data: dupPhone, error: phoneErr } = await runWithRetry(() =>
-        supabase
-          .from('users')
-          .select('id')
-          .eq('pin_code', cleanPhone)
-      );
-
-      if (phoneErr) throw phoneErr;
-      if (dupPhone && dupPhone.length > 0) {
-        alert(`เบอร์โทรศัพท์ "${cleanPhone}" ถูกใช้งานลงทะเบียนแล้ว กรุณาใช้เบอร์อื่น`);
-        setLoading(false);
-        return;
-      }
-
-      const defaultStart = lockedShop?.default_work_start || '16:00';
-      const defaultEnd = lockedShop?.default_work_end || '00:00';
-      const defaultOff = lockedShop?.default_off_day || 'ไม่มีวันหยุด';
-
-      const payload = {
-        name: formData.name.trim(),
-        pin_code: cleanPhone,
-        position: formData.position.trim() || 'พนักงานทั่วไป',
-        employment_type: formData.employment_type,
-        shop_id: lockedShop.id,
-        bank_name: formData.bank_name,
-        bank_account_no: formData.bank_account_no,
-        bank_account_name: formData.bank_account_name,
-        qr_code_url: formData.qr_code_url || null,
-        avatar_url: formData.avatar_url || null,
-        id_card_last4: cleanPhone.slice(-4) || '0000',
-        role: 'employee',
-        status: 'pending',
-        salary_rate: 0,
-        late_penalty_rate: 0,
-        is_flexible_shift: Boolean(lockedShop?.default_flexible_shift),
-        work_start: defaultStart,
-        work_end: defaultEnd,
-        off_day: defaultOff
-      };
-
       const { error } = await runWithRetry(() =>
-        supabase.from('users').insert([payload])
+        supabase.rpc('register_employee', {
+          p_shop_id: lockedShop.id,
+          p_name: cleanName,
+          p_phone: cleanPhone,
+          p_position: cleanPosition,
+          p_employment_type: formData.employment_type,
+          p_bank_name: formData.bank_name,
+          p_bank_account_no: formData.bank_account_no.trim(),
+          p_bank_account_name: formData.bank_account_name.trim(),
+          p_qr_code_url: formData.qr_code_url || null,
+          p_avatar_url: formData.avatar_url || null
+        })
       );
+
       if (error) throw error;
 
       setIsSubmitted(true);
@@ -242,7 +276,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
 
   return (
     <div className="min-h-screen w-full bg-gray-50 flex flex-col relative overflow-x-hidden">
-      
+
       {/* แสดงหน้าส่งคำขอสำเร็จ */}
       {isSubmitted ? (
         <div className="flex-1 flex flex-col items-center justify-center p-4 sm:p-6 text-center animate-in fade-in zoom-in duration-200">
@@ -264,7 +298,8 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
             </div>
 
             <button
-              onClick={() => onRegisterSuccess ? onRegisterSuccess() : onBack()}
+              type="button"
+              onClick={() => (onRegisterSuccess ? onRegisterSuccess() : onBack())}
               className="w-full py-3.5 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl shadow-lg transition text-xs sm:text-sm flex items-center justify-center space-x-2 active:scale-95 cursor-pointer mt-2"
             >
               <LogIn size={18} />
@@ -275,7 +310,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
       ) : (
         /* ฟอร์มลงทะเบียนปกติ */
         <div className="flex-1 pb-10 w-full">
-          
+
           {/* Header สีเขียวทรงโค้ง */}
           <div className="bg-[#15803d] p-4 sm:p-6 text-white rounded-b-3xl sm:rounded-b-4xl shadow-md sticky top-0 z-20 w-full">
             <div className="max-w-2xl lg:max-w-3xl mx-auto flex items-center space-x-3">
@@ -298,7 +333,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
           {/* คอนเทนเนอร์ฟอร์มลงทะเบียน */}
           <div className="max-w-2xl lg:max-w-3xl mx-auto p-3.5 sm:p-6 space-y-4 sm:space-y-6">
             <form id="register-form" onSubmit={handleSubmit} className="space-y-4 sm:space-y-5 text-xs sm:text-sm w-full">
-              
+
               {/* ข้อมูลส่วนตัว */}
               <div className="bg-white rounded-3xl p-4 sm:p-6 shadow-sm border border-gray-100 space-y-3.5 w-full box-border">
                 <div className="flex items-center space-x-2 text-gray-800 font-extrabold text-sm sm:text-base border-b border-gray-100 pb-2.5">
@@ -324,10 +359,21 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                           {lockedShop.shop_name}
                         </span>
                       </div>
-                      <span className="text-[10px] sm:text-xs bg-white text-emerald-700 px-2.5 py-1 rounded-lg font-bold border border-emerald-200 flex items-center space-x-1 shrink-0">
-                        <Lock size={11} />
-                        <span>ล็อกสาขาแล้ว</span>
-                      </span>
+                      <div className="flex items-center space-x-1.5 shrink-0">
+                        {!isShopFromLink && (
+                          <button
+                            type="button"
+                            onClick={handleChangeShop}
+                            className="text-[10px] sm:text-xs bg-white hover:bg-gray-100 text-gray-600 px-2.5 py-1 rounded-lg font-bold border border-gray-200 cursor-pointer"
+                          >
+                            เปลี่ยน
+                          </button>
+                        )}
+                        <span className="text-[10px] sm:text-xs bg-white text-emerald-700 px-2.5 py-1 rounded-lg font-bold border border-emerald-200 flex items-center space-x-1">
+                          <Lock size={11} />
+                          <span>ล็อกสาขาแล้ว</span>
+                        </span>
+                      </div>
                     </div>
                   ) : (
                     <div className="space-y-2">
@@ -341,8 +387,9 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                         />
                         <button
                           type="button"
+                          disabled={shopLoading}
                           onClick={() => fetchSingleShop(shopCodeInput, false)}
-                          className="w-full sm:w-auto px-4 py-2.5 sm:py-3 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 shrink-0 cursor-pointer transition"
+                          className="w-full sm:w-auto px-4 py-2.5 sm:py-3 bg-[#15803d] hover:bg-emerald-800 disabled:bg-gray-400 text-white font-bold rounded-xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 shrink-0 cursor-pointer transition"
                         >
                           <Search size={15} />
                           <span>ตรวจสอบร้าน</span>
@@ -364,7 +411,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                   <input
                     type="text"
                     value={formData.name}
-                    onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                    onChange={(e) => setFormData((prev) => ({ ...prev, name: e.target.value }))}
                     placeholder="เช่น สมชาย ใจดี"
                     className="w-full min-w-0 block p-2.5 sm:p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm box-border"
                     required
@@ -378,9 +425,14 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                     <input
                       type="tel"
                       inputMode="numeric"
-                      maxLength={10}
+                      maxLength={14}
                       value={formData.pin_code}
-                      onChange={(e) => setFormData({ ...formData, pin_code: e.target.value.replace(/\D/g, '') })}
+                      onChange={(e) =>
+                        setFormData((prev) => ({
+                          ...prev,
+                          pin_code: e.target.value.replace(/\D/g, '').slice(0, 10)
+                        }))
+                      }
                       placeholder="08XXXXXXXX"
                       className="w-full min-w-0 block p-2.5 sm:p-3 border rounded-xl bg-gray-50 text-center font-mono focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm font-bold box-border"
                       required
@@ -391,7 +443,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                     <label className="font-bold text-gray-700 block mb-1 text-xs sm:text-sm">ประเภทการจ้าง</label>
                     <select
                       value={formData.employment_type}
-                      onChange={(e) => setFormData({ ...formData, employment_type: e.target.value })}
+                      onChange={(e) => setFormData((prev) => ({ ...prev, employment_type: e.target.value }))}
                       className="w-full min-w-0 block p-2.5 sm:p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-medium text-xs sm:text-sm text-gray-800 cursor-pointer box-border"
                     >
                       <option value="full_time">ประจำ</option>
@@ -405,7 +457,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                   <input
                     type="text"
                     value={formData.position}
-                    onChange={(e) => setFormData({ ...formData, position: e.target.value })}
+                    onChange={(e) => setFormData((prev) => ({ ...prev, position: e.target.value }))}
                     placeholder="เช่น พนักงานเสิร์ฟ, บาริสต้า"
                     className="w-full min-w-0 block p-2.5 sm:p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm box-border"
                     required
@@ -448,7 +500,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                     <label className="font-bold text-gray-700 block mb-1 text-xs sm:text-sm">ธนาคาร</label>
                     <select
                       value={formData.bank_name}
-                      onChange={(e) => setFormData({ ...formData, bank_name: e.target.value })}
+                      onChange={(e) => setFormData((prev) => ({ ...prev, bank_name: e.target.value }))}
                       className="w-full min-w-0 block p-2.5 sm:p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-medium text-xs sm:text-sm text-gray-800 cursor-pointer box-border"
                     >
                       <option value="กสิกรไทย">กสิกรไทย (KBANK)</option>
@@ -466,7 +518,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                     <input
                       type="text"
                       value={formData.bank_account_no}
-                      onChange={(e) => setFormData({ ...formData, bank_account_no: e.target.value })}
+                      onChange={(e) => setFormData((prev) => ({ ...prev, bank_account_no: e.target.value }))}
                       placeholder="xxx-x-xxxxx-x"
                       className="w-full min-w-0 block p-2.5 sm:p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm font-mono box-border"
                     />
@@ -478,7 +530,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
                   <input
                     type="text"
                     value={formData.bank_account_name}
-                    onChange={(e) => setFormData({ ...formData, bank_account_name: e.target.value })}
+                    onChange={(e) => setFormData((prev) => ({ ...prev, bank_account_name: e.target.value }))}
                     placeholder="นาย สมชาย ใจดี"
                     className="w-full min-w-0 block p-2.5 sm:p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm box-border"
                   />
@@ -511,7 +563,7 @@ export default function EmployeeRegister({ initialShopId, onBack, onRegisterSucc
               <button
                 type="submit"
                 disabled={loading || !lockedShop}
-                className="w-full py-3.5 sm:py-4 bg-[#15803d] hover:bg-emerald-800 disabled:bg-gray-400 text-white font-bold rounded-2xl shadow-lg transition text-xs sm:text-sm flex items-center justify-center space-x-2 active:scale-[0.98] cursor-pointer"
+                className="w-full py-3.5 sm:py-4 bg-[#15803d] hover:bg-emerald-800 disabled:bg-gray-400 text-white font-bold rounded-2xl shadow-lg transition text-xs sm:text-sm flex items-center justify-center space-x-2 active:scale-[0.98] cursor-pointer disabled:cursor-not-allowed"
               >
                 <UserPlus size={18} className="shrink-0" />
                 <span>{loading ? 'กำลังส่งคำขอ...' : 'ส่งคำขอลงทะเบียน'}</span>

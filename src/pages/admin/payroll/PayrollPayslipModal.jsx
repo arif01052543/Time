@@ -6,6 +6,18 @@ import {
 } from 'lucide-react';
 import { formatThaiDate } from './payrollHelpers';
 
+const safeFormatShortDate = (d) => {
+  if (!(d instanceof Date) || Number.isNaN(d.getTime())) return '-';
+  return d.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
+};
+
+const safeFormatPaidDate = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
+};
+
 export default function PayrollPayslipModal({
   isOpen,
   onClose,
@@ -28,17 +40,16 @@ export default function PayrollPayslipModal({
   const [showOtDetails, setShowOtDetails] = useState(true);
   const [ackOverlap, setAckOverlap] = useState(false);
 
+  const overlapCount = overlapInfo?.overlapRecords?.length || 0;
+
   useEffect(() => {
     if (isOpen && selectedEmp) {
       setShowOtDetails((selectedEmp.otEntries || []).length <= 3);
       setAckOverlap(false);
     }
-  }, [isOpen, selectedEmp?.id, overlapInfo?.status]);
+  }, [isOpen, selectedEmp?.id, overlapInfo?.status, overlapCount]);
 
   if (!isOpen || !selectedEmp) return null;
-
-  const formatShortDate = (d) =>
-    d.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
 
   const isPartTime = selectedEmp.employment_type === 'part_time';
   const activeMethod = paidData ? (paidData.paymentMethod || 'transfer') : paymentMethod;
@@ -48,15 +59,26 @@ export default function PayrollPayslipModal({
     !paidData &&
     overlapInfo &&
     (overlapInfo.status === 'covered' || overlapInfo.status === 'partial') &&
-    (overlapInfo.overlapRecords || []).length > 0;
+    overlapCount > 0;
   const isCoveredByOther = hasOverlapWarning && overlapInfo.status === 'covered';
 
-  const grossVal = paidData ? paidData.grossAmount : selectedEmp.grossSalary || 0;
-  const otVal = paidData ? paidData.otAmount || 0 : selectedEmp.otAmount || 0;
+  const salaryRate = Number(selectedEmp.salary_rate || 0);
+  const hoursWorked = Number(selectedEmp.hoursWorked || 0);
+  const daysWorked = Number(selectedEmp.daysWorked || 0);
+  const lateMinutes = Number(selectedEmp.lateMinutes || 0);
+  const lateRate = Number(selectedEmp.late_penalty_rate || 0);
+  const incompleteShifts = Number(selectedEmp.incompleteShifts || 0);
+  const invalidShifts = Number(selectedEmp.invalidShifts || 0);
+
+  const grossVal = paidData ? Number(paidData.grossAmount ?? 0) : Number(selectedEmp.grossSalary || 0);
+  const otVal = paidData ? Number(paidData.otAmount ?? 0) : Number(selectedEmp.otAmount || 0);
   const otEntries = selectedEmp.otEntries || [];
-  const lateVal = paidData ? paidData.latePenalty : selectedEmp.latePenalty || 0;
-  const advanceVal = paidData ? paidData.advanceDeduction : selectedEmp.advanceDeduction || 0;
-  const netVal = paidData ? paidData.finalNet : selectedEmp.netSalary || 0;
+  const liveOtSum = otEntries.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+  const isOtListMismatch = Boolean(paidData) && otEntries.length > 0 && Math.abs(liveOtSum - otVal) > 0.01;
+  const lateVal = paidData ? Number(paidData.latePenalty ?? 0) : Number(selectedEmp.latePenalty || 0);
+  const advanceVal = paidData ? Number(paidData.advanceDeduction ?? 0) : Number(selectedEmp.advanceDeduction || 0);
+  const netVal = paidData ? Number(paidData.finalNet ?? 0) : Number(selectedEmp.netSalary || 0);
+  const paidDateLabel = paidData?.paidAt ? safeFormatPaidDate(paidData.paidAt) : '';
 
   return (
     <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200">
@@ -74,7 +96,7 @@ export default function PayrollPayslipModal({
                 : 'รายละเอียดเงินเดือน & ยืนยันจ่าย'}
             </h3>
             <p className="text-xs sm:text-sm text-emerald-700 font-semibold mt-0.5 truncate">
-              {selectedEmp.name} ({selectedEmp.position || 'พนักงาน'})
+              {selectedEmp.name || 'ไม่ระบุชื่อ'} ({selectedEmp.position || 'พนักงาน'})
             </p>
           </div>
           <div className="flex items-center space-x-1.5 shrink-0">
@@ -123,15 +145,20 @@ export default function PayrollPayslipModal({
                 isCash ? 'text-blue-700' : 'text-[#15803d]'
               }`}
             >
-              ฿{Number(netVal).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              ฿{netVal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </span>
             <span
               className={`text-[11px] mt-1 block ${
                 isCash ? 'text-blue-700/80' : 'text-emerald-700/80'
               }`}
             >
-              รอบวันที่: {formatShortDate(activeStart)} – {formatShortDate(activeEnd)}
+              รอบวันที่: {safeFormatShortDate(activeStart)} – {safeFormatShortDate(activeEnd)}
             </span>
+            {paidDateLabel && (
+              <span className="text-[10px] text-gray-500 mt-0.5 block">
+                บันทึกจ่ายเมื่อ: {paidDateLabel}
+              </span>
+            )}
             <div
               className={`mt-2 inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-white/90 border ${
                 isCash ? 'border-blue-200 text-blue-700' : 'border-emerald-200 text-emerald-700'
@@ -187,6 +214,7 @@ export default function PayrollPayslipModal({
               <div className="space-y-1.5">
                 {overlapInfo.overlapRecords.map((rec) => {
                   const recIsCash = rec.paymentMethod === 'cash';
+                  const recPaidDate = safeFormatPaidDate(rec.created_at);
                   return (
                     <div
                       key={rec.id}
@@ -194,7 +222,9 @@ export default function PayrollPayslipModal({
                     >
                       <div className="min-w-0">
                         <div className="flex items-center flex-wrap gap-1">
-                          <span className="font-bold text-gray-800">{rec.periodLabel}</span>
+                          <span className="font-bold text-gray-800">
+                            {rec.periodLabel || rec.period || 'ไม่ระบุรอบ'}
+                          </span>
                           <span
                             className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold ${
                               recIsCash
@@ -206,7 +236,7 @@ export default function PayrollPayslipModal({
                           </span>
                         </div>
                         <p className="text-gray-500 mt-0.5">
-                          จ่ายเมื่อ {new Date(rec.created_at).toLocaleDateString('th-TH')}
+                          {recPaidDate ? `จ่ายเมื่อ ${recPaidDate}` : 'บันทึกจ่ายแล้ว'}
                           {rec.startStr && rec.endStr
                             ? ` • ${formatThaiDate(rec.startStr)} – ${formatThaiDate(rec.endStr)}`
                             : ''}
@@ -252,24 +282,41 @@ export default function PayrollPayslipModal({
                   {isPartTime ? 'ชั่วโมงทำงานรวม' : 'จำนวนวันทำงาน'}
                 </span>
                 <span className="font-bold text-gray-800 font-mono text-xs sm:text-sm">
-                  {isPartTime ? `${selectedEmp.hoursWorked} ชม.` : `${selectedEmp.daysWorked} วัน`}
+                  {isPartTime ? `${hoursWorked} ชม.` : `${daysWorked} วัน`}
                 </span>
                 {isPartTime && (
                   <span className="text-[9px] text-gray-400 block">
-                    (เข้างานทั้งหมด {selectedEmp.daysWorked} วัน)
+                    (เข้างานทั้งหมด {daysWorked} วัน)
                   </span>
                 )}
               </div>
               <div className="bg-white p-2.5 sm:p-3 rounded-xl border border-gray-100">
                 <span className="text-[10px] sm:text-xs text-gray-400 font-medium block">เวลามาสายสะสม</span>
                 <span className="font-bold text-orange-600 font-mono text-xs sm:text-sm">
-                  {selectedEmp.lateMinutes} นาที
+                  {lateMinutes} นาที
                 </span>
                 <span className="text-[9px] text-gray-400 block">
-                  (หัก ฿{selectedEmp.late_penalty_rate || 0}/นาที)
+                  (หัก ฿{lateRate}/นาที)
                 </span>
               </div>
             </div>
+
+            {!paidData && isPartTime && (incompleteShifts > 0 || invalidShifts > 0) && (
+              <div className="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 text-[11px] text-amber-800 space-y-0.5">
+                {incompleteShifts > 0 && (
+                  <p className="flex items-center space-x-1.5 font-semibold">
+                    <AlertTriangle size={12} className="text-amber-600 shrink-0" />
+                    <span>มี {incompleteShifts} กะที่ยังไม่ลงเวลาออกงาน (ยังไม่ถูกนับชั่วโมง)</span>
+                  </p>
+                )}
+                {invalidShifts > 0 && (
+                  <p className="flex items-center space-x-1.5 font-semibold text-red-700">
+                    <AlertTriangle size={12} className="text-red-600 shrink-0" />
+                    <span>มี {invalidShifts} กะที่เวลาออกน้อยกว่าเวลาเข้า กรุณาตรวจสอบ</span>
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
           {/* 3. รายการเงินได้ (+) & รายการเงินหักอัตโนมัติ (-) */}
@@ -294,11 +341,13 @@ export default function PayrollPayslipModal({
 
               <div className="flex justify-between items-center gap-2 text-gray-600 pl-2">
                 <span>
-                  {isPartTime
-                    ? `ค่าจ้างพื้นฐาน (${selectedEmp.hoursWorked} ชม. × ฿${selectedEmp.salary_rate})`
-                    : `ค่าจ้างพื้นฐาน (${selectedEmp.daysWorked} วัน × ฿${selectedEmp.salary_rate})`}
+                  {paidData
+                    ? 'ค่าจ้างพื้นฐาน (ตามยอดบันทึกจ่าย)'
+                    : isPartTime
+                    ? `ค่าจ้างพื้นฐาน (${hoursWorked} ชม. × ฿${salaryRate})`
+                    : `ค่าจ้างพื้นฐาน (${daysWorked} วัน × ฿${salaryRate})`}
                 </span>
-                <span className="font-bold text-gray-800 font-mono shrink-0">฿{Number(grossVal).toFixed(2)}</span>
+                <span className="font-bold text-gray-800 font-mono shrink-0">฿{grossVal.toFixed(2)}</span>
               </div>
 
               <div className="flex justify-between items-center gap-2 text-gray-600 pl-2">
@@ -320,16 +369,16 @@ export default function PayrollPayslipModal({
                     otVal > 0 ? 'text-[#15803d]' : 'text-gray-400'
                   }`}
                 >
-                  {otVal > 0 ? `+฿${Number(otVal).toFixed(2)}` : '฿0.00'}
+                  {otVal > 0 ? `+฿${otVal.toFixed(2)}` : '฿0.00'}
                 </span>
               </div>
 
               {otEntries.length > 0 && showOtDetails && (
                 <>
                   <div className="ml-2 mt-1 bg-teal-50/70 border border-teal-100 rounded-xl p-2.5 pr-2 space-y-1.5 max-h-36 overflow-y-auto">
-                    {otEntries.map((item) => (
+                    {otEntries.map((item, idx) => (
                       <div
-                        key={item.id}
+                        key={item.id || idx}
                         className="flex justify-between items-center gap-2 text-[11px] text-teal-900"
                       >
                         <span className="truncate">
@@ -342,6 +391,11 @@ export default function PayrollPayslipModal({
                       </div>
                     ))}
                   </div>
+                  {isOtListMismatch && (
+                    <p className="ml-2 text-[10px] text-amber-700 font-medium">
+                      * รายการ OT ปัจจุบันรวม ฿{liveOtSum.toFixed(2)} (ไม่ตรงกับยอดที่บันทึกจ่ายจริง ฿{otVal.toFixed(2)})
+                    </p>
+                  )}
                   {otEntries.length > 4 && (
                     <p className="ml-2 text-[10px] text-teal-600/80 text-right">
                       เลื่อนในกรอบเพื่อดูครบทั้ง {otEntries.length} รายการ
@@ -357,19 +411,21 @@ export default function PayrollPayslipModal({
                 <span>รายการเงินหักอัตโนมัติ (-)</span>
               </div>
               <div className="flex justify-between items-center gap-2 text-gray-600 pl-2">
-                <span>หักมาสาย ({selectedEmp.lateMinutes} นาที)</span>
-                <span className="font-bold text-red-600 font-mono shrink-0">-฿{Number(lateVal).toFixed(2)}</span>
+                <span>
+                  {paidData ? 'หักมาสาย (ตามยอดบันทึกจ่าย)' : `หักมาสาย (${lateMinutes} นาที)`}
+                </span>
+                <span className="font-bold text-red-600 font-mono shrink-0">-฿{lateVal.toFixed(2)}</span>
               </div>
               <div className="flex justify-between items-center gap-2 text-gray-600 pl-2">
                 <span>
                   หักเบิกเงินล่วงหน้า{' '}
-                  {selectedEmp.approvedAdvancesCount > 0 && (
+                  {!paidData && selectedEmp.approvedAdvancesCount > 0 && (
                     <span className="text-[10px] text-orange-600 font-bold">
                       (อนุมัติแล้ว {selectedEmp.approvedAdvancesCount} รายการ)
                     </span>
                   )}
                 </span>
-                <span className="font-bold text-red-600 font-mono shrink-0">-฿{Number(advanceVal).toFixed(2)}</span>
+                <span className="font-bold text-red-600 font-mono shrink-0">-฿{advanceVal.toFixed(2)}</span>
               </div>
             </div>
           </div>
@@ -447,7 +503,7 @@ export default function PayrollPayslipModal({
                       <div>
                         <button
                           type="button"
-                          onClick={() => onDownloadQR(selectedEmp.qr_code_url, selectedEmp.name)}
+                          onClick={() => onDownloadQR && onDownloadQR(selectedEmp.qr_code_url, selectedEmp.name)}
                           className="mt-1 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-[#15803d] font-bold text-[11px] sm:text-xs rounded-xl inline-flex items-center space-x-1.5 border border-emerald-200 transition active:scale-95 shadow-sm cursor-pointer"
                         >
                           <Download size={13} />
