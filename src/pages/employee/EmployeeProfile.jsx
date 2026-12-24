@@ -1,10 +1,27 @@
-import React, { useState, useEffect } from 'react';
-import { supabase } from '../../services/supabaseClient';
-import { 
-  ArrowLeft, Camera, Lock, LogOut, User, CreditCard, 
-  Store, Key, CheckCircle2, X, ShieldCheck, 
+import React, { useState, useEffect, useRef } from 'react';
+import { supabase, setActiveShopId } from '../../services/supabaseClient';
+import {
+  ArrowLeft, Camera, Lock, LogOut, User, CreditCard,
+  Store, Key, CheckCircle2, X, ShieldCheck,
   Home, Wallet, QrCode, Edit3, Trash2, AlertCircle, Loader2
 } from 'lucide-react';
+
+const MAX_RAW_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+
+const BANK_OPTIONS = [
+  { value: 'กสิกรไทย', label: 'กสิกรไทย (KBANK)' },
+  { value: 'ไทยพาณิชย์', label: 'ไทยพาณิชย์ (SCB)' },
+  { value: 'กรุงไทย', label: 'กรุงไทย (KTB)' },
+  { value: 'กรุงเทพ', label: 'กรุงเทพ (BBL)' },
+  { value: 'กรุงศรีอยุธยา', label: 'กรุงศรีอยุธยา (BAY)' },
+  { value: 'ออมสิน', label: 'ออมสิน (GSB)' },
+  { value: 'พร้อมเพย์', label: 'พร้อมเพย์ (PromptPay)' }
+];
+
+const formatTimeShort = (val, fallback) => {
+  const target = typeof val === 'string' && val.includes(':') ? val : fallback;
+  return String(target || '').trim().slice(0, 5);
+};
 
 // ย่อขนาดรูปภาพก่อนแปลงเป็น Base64 เพื่อป้องกันไฟล์ขนาดใหญ่เกินไปและทำให้โหลดเร็วขึ้น
 const compressImageToDataUrl = (file, maxDimension = 420, quality = 0.82) => {
@@ -58,7 +75,7 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
   // Modal แก้ไขข้อมูลบัญชี & แนบ QR Code
   const [showBankModal, setShowBankModal] = useState(false);
   const [bankForm, setBankForm] = useState({
-    bank_name: '',
+    bank_name: 'กสิกรไทย',
     bank_account_no: '',
     bank_account_name: '',
     qr_code_url: null
@@ -67,56 +84,146 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
 
   // Toast การแจ้งเตือน
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
+  const toastTimerRef = useRef(null);
+  const pinCloseTimerRef = useRef(null);
 
-  useEffect(() => {
-    if (currentUser?.id) {
-      fetchLatestUserData();
-    }
-  }, [currentUser]);
-
-  const fetchLatestUserData = async () => {
-    try {
-      const { data, error } = await supabase
-        .from('users')
-        .select('*, shops(*)')
-        .eq('id', currentUser.id)
-        .single();
-
-      if (error) throw error;
-      if (data) {
-        setUserInfo(data);
-        setBankForm({
-          bank_name: data.bank_name || 'กสิกรไทย',
-          bank_account_no: data.bank_account_no || '',
-          bank_account_name: data.bank_account_name || data.name || '',
-          qr_code_url: data.qr_code_url || null
-        });
-      }
-    } catch (err) {
-      console.error('Error fetching user data:', err);
-    }
-  };
+  const getResolvedShopId = () =>
+    userInfo?.shop_id ||
+    currentUser?.shop_id ||
+    selectedBranch?.id ||
+    userInfo?.shops?.id ||
+    currentUser?.shops?.id ||
+    '';
 
   const showToast = (message, type = 'success') => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToast({ show: true, message, type });
-    setTimeout(() => setToast({ show: false, message: '', type: 'success' }), 3000);
+    toastTimerRef.current = setTimeout(() => {
+      setToast({ show: false, message: '', type: 'success' });
+    }, 3000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (pinCloseTimerRef.current) clearTimeout(pinCloseTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    let isCancelled = false;
+    const shopId = currentUser?.shop_id || selectedBranch?.id || currentUser?.shops?.id;
+    if (!currentUser?.id || !shopId) return;
+
+    setUserInfo(currentUser);
+
+    const fetchLatestUserData = async () => {
+      try {
+        setActiveShopId(shopId);
+        const { data, error } = await supabase
+          .from('users')
+          .select('*, shops(*)')
+          .eq('id', currentUser.id)
+          .eq('shop_id', shopId)
+          .single();
+
+        if (isCancelled) return;
+        if (error) throw error;
+        if (data) {
+          setUserInfo(data);
+          setBankForm({
+            bank_name: data.bank_name || 'กสิกรไทย',
+            bank_account_no: data.bank_account_no || '',
+            bank_account_name: data.bank_account_name || data.name || '',
+            qr_code_url: data.qr_code_url || null
+          });
+        }
+      } catch (err) {
+        if (!isCancelled) {
+          console.error('Error fetching user data:', err);
+        }
+      }
+    };
+
+    fetchLatestUserData();
+    return () => {
+      isCancelled = true;
+    };
+  }, [currentUser?.id, currentUser?.shop_id, selectedBranch?.id]);
+
+  const openBankModal = () => {
+    setBankForm({
+      bank_name: userInfo?.bank_name || 'กสิกรไทย',
+      bank_account_no: userInfo?.bank_account_no || '',
+      bank_account_name: userInfo?.bank_account_name || userInfo?.name || '',
+      qr_code_url: userInfo?.qr_code_url || null
+    });
+    setShowBankModal(true);
+  };
+
+  const openPinModal = () => {
+    if (pinCloseTimerRef.current) {
+      clearTimeout(pinCloseTimerRef.current);
+      pinCloseTimerRef.current = null;
+    }
+    setPinError('');
+    setPinSuccess('');
+    setPinForm({ currentPin: '', newPin: '', confirmPin: '' });
+    setShowPinModal(true);
+  };
+
+  const closePinModal = () => {
+    if (pinCloseTimerRef.current) {
+      clearTimeout(pinCloseTimerRef.current);
+      pinCloseTimerRef.current = null;
+    }
+    setShowPinModal(false);
+    setPinError('');
+    setPinSuccess('');
+    setPinForm({ currentPin: '', newPin: '', confirmPin: '' });
+  };
+
+  const validateImageFile = (file) => {
+    if (!file.type || !file.type.startsWith('image/')) {
+      showToast('กรุณาเลือกไฟล์รูปภาพเท่านั้น (JPG, PNG ฯลฯ)', 'error');
+      return false;
+    }
+    if (file.size > MAX_RAW_IMAGE_BYTES) {
+      showToast('ขนาดไฟล์รูปภาพต้องไม่เกิน 10 MB', 'error');
+      return false;
+    }
+    return true;
   };
 
   // เปลี่ยนรูปโปรไฟล์ (ย่อขนาดอัตโนมัติ)
   const handleAvatarChange = async (e) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    e.target.value = '';
+    if (!file || isUploading) return;
+    if (!validateImageFile(file)) return;
+
+    const shopId = getResolvedShopId();
+    if (!userInfo?.id || !shopId) {
+      showToast('ไม่พบข้อมูลผู้ใช้หรือร้านค้า กรุณาเข้าสู่ระบบใหม่', 'error');
+      return;
+    }
 
     setIsUploading(true);
     try {
+      setActiveShopId(shopId);
       const compressedAvatar = await compressImageToDataUrl(file, 400, 0.82);
 
-      const { error } = await supabase
+      const { data: updatedRows, error } = await supabase
         .from('users')
         .update({ avatar_url: compressedAvatar })
-        .eq('id', userInfo.id);
+        .eq('id', userInfo.id)
+        .eq('shop_id', shopId)
+        .select('id');
 
       if (error) throw error;
+      if (!updatedRows || updatedRows.length === 0) {
+        throw new Error('ไม่สามารถอัปเดตรูปโปรไฟล์ได้ (ไม่พบข้อมูลหรือติดสิทธิ์ RLS)');
+      }
 
       setUserInfo((prev) => ({ ...prev, avatar_url: compressedAvatar }));
       showToast('อัปเดตรูปโปรไฟล์สำเร็จเรียบร้อย');
@@ -130,12 +237,14 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
   // แนบไฟล์รูป QR Code (ย่อขนาดอัตโนมัติ)
   const handleQrUpload = async (e) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    if (!validateImageFile(file)) return;
 
     try {
       const compressedQr = await compressImageToDataUrl(file, 480, 0.85);
       setBankForm((prev) => ({ ...prev, qr_code_url: compressedQr }));
-    } catch (err) {
+    } catch {
       showToast('ไม่สามารถอ่านไฟล์รูปภาพได้', 'error');
     }
   };
@@ -143,22 +252,42 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
   // บันทึกข้อมูลบัญชีธนาคาร & QR Code
   const handleSaveBankInfo = async (e) => {
     e.preventDefault();
-    setIsSavingBank(true);
+    if (isSavingBank) return;
 
+    const cleanAccountNo = bankForm.bank_account_no.trim();
+    const cleanAccountName = bankForm.bank_account_name.trim();
+    if (!cleanAccountNo || !cleanAccountName) {
+      showToast('กรุณากรอกเลขที่บัญชีและชื่อบัญชีให้ครบถ้วน', 'error');
+      return;
+    }
+
+    const shopId = getResolvedShopId();
+    if (!userInfo?.id || !shopId) {
+      showToast('ไม่พบข้อมูลผู้ใช้หรือร้านค้า กรุณาเข้าสู่ระบบใหม่', 'error');
+      return;
+    }
+
+    setIsSavingBank(true);
     try {
+      setActiveShopId(shopId);
       const payload = {
-        bank_name: bankForm.bank_name,
-        bank_account_no: bankForm.bank_account_no.trim(),
-        bank_account_name: bankForm.bank_account_name.trim(),
+        bank_name: bankForm.bank_name || 'กสิกรไทย',
+        bank_account_no: cleanAccountNo,
+        bank_account_name: cleanAccountName,
         qr_code_url: bankForm.qr_code_url
       };
 
-      const { error } = await supabase
+      const { data: updatedRows, error } = await supabase
         .from('users')
         .update(payload)
-        .eq('id', userInfo.id);
+        .eq('id', userInfo.id)
+        .eq('shop_id', shopId)
+        .select('id');
 
       if (error) throw error;
+      if (!updatedRows || updatedRows.length === 0) {
+        throw new Error('ไม่สามารถบันทึกข้อมูลบัญชีได้ (ไม่พบข้อมูลหรือติดสิทธิ์ RLS)');
+      }
 
       setUserInfo((prev) => ({ ...prev, ...payload }));
       setShowBankModal(false);
@@ -173,41 +302,55 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
   // เปลี่ยนรหัส PIN
   const handleChangePin = async (e) => {
     e.preventDefault();
+    if (isSavingPin) return;
+
     setPinError('');
     setPinSuccess('');
 
     const currentSavedPin = String(userInfo?.pin_code || '1234');
+    const cleanNewPin = pinForm.newPin.trim();
+    const cleanConfirmPin = pinForm.confirmPin.trim();
 
     if (pinForm.currentPin !== currentSavedPin) {
       setPinError('รหัส PIN เดิมไม่ถูกต้อง');
       return;
     }
 
-    if (pinForm.newPin.length < 4) {
-      setPinError('รหัส PIN ใหม่ต้องมีอย่างน้อย 4 ตัวอักษร/ตัวเลข');
+    if (cleanNewPin.length < 4 || cleanNewPin.length > 6) {
+      setPinError('รหัส PIN ใหม่ต้องมีความยาว 4-6 ตัวอักษร/ตัวเลข');
       return;
     }
 
-    if (pinForm.newPin !== pinForm.confirmPin) {
+    if (cleanNewPin !== cleanConfirmPin) {
       setPinError('รหัส PIN ใหม่และการยืนยันรหัสไม่ตรงกัน');
+      return;
+    }
+
+    const shopId = getResolvedShopId();
+    if (!userInfo?.id || !shopId) {
+      setPinError('ไม่พบข้อมูลผู้ใช้หรือร้านค้า กรุณาเข้าสู่ระบบใหม่');
       return;
     }
 
     setIsSavingPin(true);
     try {
-      const { error } = await supabase
+      setActiveShopId(shopId);
+      const { data: updatedRows, error } = await supabase
         .from('users')
-        .update({ pin_code: pinForm.newPin })
-        .eq('id', userInfo.id);
+        .update({ pin_code: cleanNewPin })
+        .eq('id', userInfo.id)
+        .eq('shop_id', shopId)
+        .select('id');
 
       if (error) throw error;
+      if (!updatedRows || updatedRows.length === 0) {
+        throw new Error('ไม่สามารถเปลี่ยนรหัส PIN ได้ (ไม่พบข้อมูลหรือติดสิทธิ์ RLS)');
+      }
 
-      setUserInfo((prev) => ({ ...prev, pin_code: pinForm.newPin }));
+      setUserInfo((prev) => ({ ...prev, pin_code: cleanNewPin }));
       setPinSuccess('เปลี่ยนรหัส PIN สำเร็จแล้ว');
-      setTimeout(() => {
-        setShowPinModal(false);
-        setPinForm({ currentPin: '', newPin: '', confirmPin: '' });
-        setPinSuccess('');
+      pinCloseTimerRef.current = setTimeout(() => {
+        closePinModal();
       }, 1500);
     } catch (err) {
       setPinError('เกิดข้อผิดพลาดในการบันทึก: ' + err.message);
@@ -230,8 +373,10 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
   const employmentLabel = isPartTime ? 'พนักงานพาร์ทไทม์' : 'พนักงานประจำ';
   const salaryUnitLabel = isPartTime ? 'ชั่วโมง' : isMonthly ? 'เดือน' : 'วัน';
   const displayShopName = selectedBranch?.shop_name || userInfo?.shops?.shop_name || 'สาขาหลัก';
-  const workStartDisplay = userInfo?.work_start || selectedBranch?.default_work_start || '16:00';
-  const workEndDisplay = userInfo?.work_end || selectedBranch?.default_work_end || '00:00';
+  const workStartDisplay = formatTimeShort(userInfo?.work_start, selectedBranch?.default_work_start || '16:00');
+  const workEndDisplay = formatTimeShort(userInfo?.work_end, selectedBranch?.default_work_end || '00:00');
+  const hasCustomBankOption =
+    Boolean(bankForm.bank_name) && !BANK_OPTIONS.some((opt) => opt.value === bankForm.bank_name);
 
   return (
     <div className="min-h-screen w-full bg-gray-50 flex flex-col relative overflow-x-hidden">
@@ -241,6 +386,7 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
         <div className="bg-[#15803d] pt-6 pb-14 px-4 sm:px-6 text-white rounded-b-3xl sm:rounded-b-[44px] shadow-md sticky top-0 z-20 w-full">
           <div className="max-w-3xl lg:max-w-5xl mx-auto flex justify-between items-center">
             <button
+              type="button"
               onClick={onBack}
               className="w-10 h-10 bg-white/10 hover:bg-white/20 rounded-2xl flex items-center justify-center transition backdrop-blur-sm cursor-pointer shrink-0"
             >
@@ -379,7 +525,8 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
                   <span>ข้อมูลบัญชีรับเงิน</span>
                 </div>
                 <button
-                  onClick={() => setShowBankModal(true)}
+                  type="button"
+                  onClick={openBankModal}
                   className="flex items-center space-x-1 text-xs font-bold text-[#15803d] bg-emerald-50 hover:bg-emerald-100 px-3 py-1 rounded-xl transition cursor-pointer shrink-0"
                 >
                   <Edit3 size={14} />
@@ -429,7 +576,8 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <button
-                onClick={() => setShowPinModal(true)}
+                type="button"
+                onClick={openPinModal}
                 className="w-full p-3.5 rounded-2xl bg-gray-50 hover:bg-emerald-50/60 border border-gray-100 flex items-center justify-between gap-2 text-xs sm:text-sm transition group cursor-pointer"
               >
                 <div className="flex items-center space-x-3 min-w-0">
@@ -449,6 +597,7 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
               </button>
 
               <button
+                type="button"
                 onClick={onLogout}
                 className="w-full p-3.5 rounded-2xl bg-red-50 hover:bg-red-100 border border-red-100 flex items-center justify-between text-xs sm:text-sm transition text-red-600 font-bold active:scale-[0.98] cursor-pointer"
               >
@@ -476,6 +625,7 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
                 <h3 className="font-extrabold text-gray-800 text-sm sm:text-base">แก้ไขข้อมูลบัญชีรับเงิน</h3>
               </div>
               <button
+                type="button"
                 onClick={() => setShowBankModal(false)}
                 className="w-8 h-8 bg-gray-100 hover:bg-gray-200 text-gray-500 rounded-full flex items-center justify-center font-bold transition cursor-pointer shrink-0"
               >
@@ -491,13 +641,14 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
                   onChange={(e) => setBankForm({ ...bankForm, bank_name: e.target.value })}
                   className="w-full p-3 border rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 font-medium text-xs sm:text-sm cursor-pointer box-border"
                 >
-                  <option value="กสิกรไทย">กสิกรไทย (KBANK)</option>
-                  <option value="ไทยพาณิชย์">ไทยพาณิชย์ (SCB)</option>
-                  <option value="กรุงไทย">กรุงไทย (KTB)</option>
-                  <option value="กรุงเทพ">กรุงเทพ (BBL)</option>
-                  <option value="กรุงศรีอยุธยา">กรุงศรีอยุธยา (BAY)</option>
-                  <option value="ออมสิน">ออมสิน (GSB)</option>
-                  <option value="พร้อมเพย์">พร้อมเพย์ (PromptPay)</option>
+                  {hasCustomBankOption && (
+                    <option value={bankForm.bank_name}>{bankForm.bank_name}</option>
+                  )}
+                  {BANK_OPTIONS.map((bank) => (
+                    <option key={bank.value} value={bank.value}>
+                      {bank.label}
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -554,7 +705,7 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
                   <label className="border-2 border-dashed border-gray-300 hover:border-emerald-500 rounded-2xl p-4 flex flex-col items-center justify-center bg-gray-50 cursor-pointer transition group">
                     <QrCode size={26} className="text-gray-400 group-hover:text-emerald-600 mb-1" />
                     <span className="text-xs sm:text-sm font-bold text-gray-600 group-hover:text-emerald-800">คลิกเพื่ออัปโหลด QR Code</span>
-                    <span className="text-[10px] sm:text-xs text-gray-400">รองรับไฟล์ JPG, PNG</span>
+                    <span className="text-[10px] sm:text-xs text-gray-400">รองรับไฟล์ JPG, PNG (ไม่เกิน 10 MB)</span>
                     <input
                       type="file"
                       accept="image/*"
@@ -590,7 +741,8 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
                 <h3 className="font-extrabold text-gray-800 text-sm sm:text-base">เปลี่ยนรหัส PIN เข้าใช้งาน</h3>
               </div>
               <button
-                onClick={() => setShowPinModal(false)}
+                type="button"
+                onClick={closePinModal}
                 className="w-8 h-8 bg-gray-100 hover:bg-gray-200 text-gray-500 rounded-full flex items-center justify-center font-bold transition cursor-pointer shrink-0"
               >
                 <X size={16} />
@@ -616,7 +768,7 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
                 <label className="font-bold text-gray-700 block mb-1">รหัส PIN เดิม</label>
                 <input
                   type="password"
-                  maxLength={6}
+                  autoComplete="current-password"
                   placeholder="ป้อน PIN เดิม"
                   value={pinForm.currentPin}
                   onChange={(e) => setPinForm({ ...pinForm, currentPin: e.target.value })}
@@ -629,6 +781,7 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
                 <label className="font-bold text-gray-700 block mb-1">รหัส PIN ใหม่</label>
                 <input
                   type="password"
+                  autoComplete="new-password"
                   maxLength={6}
                   placeholder="ป้อน PIN ใหม่ (4-6 ตัว)"
                   value={pinForm.newPin}
@@ -642,6 +795,7 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
                 <label className="font-bold text-gray-700 block mb-1">ยืนยันรหัส PIN ใหม่</label>
                 <input
                   type="password"
+                  autoComplete="new-password"
                   maxLength={6}
                   placeholder="ป้อน PIN ใหม่ อีกครั้ง"
                   value={pinForm.confirmPin}
@@ -666,6 +820,7 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
       {/* BOTTOM NAVIGATION BAR จัดกลางตามทุกขนาดหน้าจอ */}
       <div className="fixed bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-md sm:max-w-lg bg-white/95 backdrop-blur-md rounded-3xl shadow-xl border border-gray-100 p-1.5 flex justify-around items-center z-30">
         <button
+          type="button"
           onClick={() => (onTabChange ? onTabChange('home') : onBack())}
           className="flex-1 flex flex-col items-center py-1.5 px-4 rounded-2xl transition text-gray-400 hover:text-gray-600 cursor-pointer"
         >
@@ -674,6 +829,7 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
         </button>
 
         <button
+          type="button"
           onClick={() => (onTabChange ? onTabChange('payroll') : onBack())}
           className="flex-1 flex flex-col items-center py-1.5 px-4 rounded-2xl transition text-gray-400 hover:text-gray-600 cursor-pointer"
         >
@@ -682,6 +838,7 @@ export default function EmployeeProfile({ currentUser, selectedBranch, onBack, o
         </button>
 
         <button
+          type="button"
           className="flex-1 flex flex-col items-center py-1.5 px-4 rounded-2xl transition bg-emerald-50 text-[#15803d] font-bold cursor-pointer"
         >
           <User size={22} className="text-[#15803d]" />
