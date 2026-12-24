@@ -1,10 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { supabase, setActiveShopId } from '../../services/supabaseClient';
 import {
   ArrowLeft, Calendar, Clock, CheckCircle2,
   Banknote, CreditCard, FileText, X, ChevronDown, ChevronUp,
   Home, Wallet, User, ChevronRight, FileCheck, Eye, Download,
-  TrendingUp, Layers, AlertTriangle, History
+  TrendingUp, Layers, AlertTriangle, History, Loader2
 } from 'lucide-react';
 import {
   PAYROLL_PERIOD_OPTIONS,
@@ -56,6 +56,11 @@ const getPrevMonthStr = (dateStr) => {
   return `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, '0')}`;
 };
 
+const formatShiftTimeDisplay = (val) => {
+  if (!val) return '';
+  return String(val).trim().slice(0, 5);
+};
+
 const RELATION_RANK = { exact: 0, covered: 1, partial: 2, other: 3 };
 
 const getRelationBadge = (relation) => {
@@ -85,15 +90,26 @@ const getRelationBadge = (relation) => {
 
 export default function EmployeePayroll({ currentUser, selectedBranch, onBack, onTabChange }) {
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [shopInfo, setShopInfo] = useState(selectedBranch || currentUser?.shops || null);
+  const [shopLoadFailed, setShopLoadFailed] = useState(false);
 
   const [selectedMonth, setSelectedMonth] = useState(() => {
     const now = new Date();
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
   });
 
-  const isPartTime = currentUser?.employment_type === 'part_time';
-  const targetShopId = selectedBranch?.id || currentUser?.shop_id || shopInfo?.id;
+  const empType = String(currentUser?.employment_type || '').toLowerCase().trim();
+  const isPartTime =
+    empType === 'part_time' ||
+    empType === 'part-time' ||
+    empType === 'parttime' ||
+    empType === 'hourly' ||
+    empType.includes('พาร์ทไทม์') ||
+    empType.includes('ชั่วโมง');
+
+  const targetShopId =
+    selectedBranch?.id || currentUser?.shop_id || shopInfo?.id || currentUser?.shops?.id || '';
   const periodScopeKey = `${currentUser?.id || ''}_${targetShopId || 'all'}`;
 
   const [periodState, setPeriodState] = useState(() => ({
@@ -122,26 +138,46 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
   });
 
   const [showPeriodDropdown, setShowPeriodDropdown] = useState(false);
+  const periodDropdownRef = useRef(null);
+  const fetchRequestIdRef = useRef(0);
 
   const currentPeriodLabel = selectedPeriod
     ? PAYROLL_PERIOD_OPTIONS.find((p) => p.key === selectedPeriod)?.label || 'เลือกรอบการจ่ายเงิน...'
     : 'เลือกรอบการจ่ายเงิน...';
 
   const handleMonthChange = (newMonth) => {
+    if (!newMonth || !/^\d{4}-\d{2}$/.test(newMonth)) return;
     setSelectedMonth(newMonth);
-    if (newMonth) {
-      const [y, m] = newMonth.split('-').map(Number);
-      const lastDay = new Date(y, m, 0).getDate();
-      setCustomStartDate(`${newMonth}-01`);
-      setCustomEndDate(`${newMonth}-${String(lastDay).padStart(2, '0')}`);
-    }
+    const [y, m] = newMonth.split('-').map(Number);
+    const lastDay = new Date(y, m, 0).getDate();
+    setCustomStartDate(`${newMonth}-01`);
+    setCustomEndDate(`${newMonth}-${String(lastDay).padStart(2, '0')}`);
   };
 
-  // ดึงเฉพาะชื่อร้าน (ถ้ายังไม่มีใน state)
+  // ปิด dropdown เมื่อคลิกข้างนอก
   useEffect(() => {
+    if (!showPeriodDropdown) return;
+    const handleOutsideClick = (event) => {
+      if (periodDropdownRef.current && !periodDropdownRef.current.contains(event.target)) {
+        setShowPeriodDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, [showPeriodDropdown]);
+
+  // ซิงก์ชื่อร้านจาก props หรือดึงจากฐานข้อมูลถ้ายังไม่มี
+  useEffect(() => {
+    if (selectedBranch?.shop_name) {
+      setShopInfo(selectedBranch);
+      setShopLoadFailed(false);
+      return;
+    }
+
     const shopId = selectedBranch?.id || currentUser?.shop_id || currentUser?.shops?.id;
     if (!shopId || shopInfo?.shop_name) return;
 
+    let isCancelled = false;
     setActiveShopId(shopId);
     supabase
       .from('shops')
@@ -149,9 +185,19 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       .eq('id', shopId)
       .single()
       .then(({ data, error }) => {
-        if (!error && data) setShopInfo(data);
+        if (isCancelled) return;
+        if (!error && data) {
+          setShopInfo(data);
+          setShopLoadFailed(false);
+        } else {
+          setShopLoadFailed(true);
+        }
       });
-  }, [currentUser, selectedBranch]);
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [currentUser?.shop_id, currentUser?.shops?.id, selectedBranch?.id, selectedBranch?.shop_name, shopInfo?.shop_name]);
 
   // ตัวเลขสรุปการทำงานและเงินเดือน
   const [daysWorked, setDaysWorked] = useState(0);
@@ -192,6 +238,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
   const [paidSlips, setPaidSlips] = useState([]);
   const [displaySlips, setDisplaySlips] = useState([]);
   const [selectedSlip, setSelectedSlip] = useState(null);
+  const [loadingSlipProof, setLoadingSlipProof] = useState(false);
   const [showSlipModal, setShowSlipModal] = useState(false);
   const [previewSlipData, setPreviewSlipData] = useState(null);
 
@@ -243,12 +290,13 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
   };
 
   useEffect(() => {
-    if (!currentUser?.id) return;
+    if (!currentUser?.id || !targetShopId) {
+      setLoading(false);
+      return;
+    }
     if (selectedPeriod === 'custom' && (!customStartDate || !customEndDate)) return;
 
-    if (targetShopId) {
-      setActiveShopId(targetShopId);
-    }
+    setActiveShopId(targetShopId);
 
     if (!selectedPeriod) {
       fetchMonthSlipsOnly();
@@ -306,6 +354,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
     if (!start || !end) return 1;
     const s = new Date(start);
     const e = new Date(end);
+    if (Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) return 1;
     const diffTime = Math.abs(e - s);
     return Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
   };
@@ -336,21 +385,22 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
   // เมื่อยังไม่เลือกรอบจ่าย ดึงเฉพาะหลักฐานการจ่ายของเดือนที่เลือกมาแสดงรอไว้ก่อน
   const fetchMonthSlipsOnly = async () => {
-    if (!currentUser?.id || !selectedMonth) return;
-    if (targetShopId) {
-      setActiveShopId(targetShopId);
-    }
+    if (!currentUser?.id || !selectedMonth || !targetShopId) return;
+
+    const reqId = ++fetchRequestIdRef.current;
+    setActiveShopId(targetShopId);
     setLoading(true);
+    setLoadError('');
+
     try {
-      let q = supabase
+      let res = await supabase
         .from('payrolls')
         .select('id, month, period, gross_amount, ot_amount, late_penalty, advance_deduction, net_amount, payment_method, created_at')
+        .eq('shop_id', targetShopId)
         .eq('user_id', currentUser.id)
         .eq('month', selectedMonth)
         .order('created_at', { ascending: false });
-      if (targetShopId) q = q.eq('shop_id', targetShopId);
 
-      let res = await q;
       if (res.error) {
         const errMsg = String(res.error.message || '').toLowerCase();
         const isMissingColError =
@@ -363,43 +413,46 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
           let fallbackRes = null;
 
           if (!errMsg.includes('ot_amount')) {
-            let q2 = supabase
+            fallbackRes = await supabase
               .from('payrolls')
               .select('id, month, period, gross_amount, ot_amount, late_penalty, advance_deduction, net_amount, created_at')
+              .eq('shop_id', targetShopId)
               .eq('user_id', currentUser.id)
               .eq('month', selectedMonth)
               .order('created_at', { ascending: false });
-            if (targetShopId) q2 = q2.eq('shop_id', targetShopId);
-            fallbackRes = await q2;
           }
 
           if ((!fallbackRes || fallbackRes.error) && !errMsg.includes('payment_method')) {
-            let q3 = supabase
+            fallbackRes = await supabase
               .from('payrolls')
               .select('id, month, period, gross_amount, late_penalty, advance_deduction, net_amount, payment_method, created_at')
+              .eq('shop_id', targetShopId)
               .eq('user_id', currentUser.id)
               .eq('month', selectedMonth)
               .order('created_at', { ascending: false });
-            if (targetShopId) q3 = q3.eq('shop_id', targetShopId);
-            fallbackRes = await q3;
           }
 
           if (!fallbackRes || fallbackRes.error) {
-            let q4 = supabase
+            res = await supabase
               .from('payrolls')
               .select('id, month, period, gross_amount, late_penalty, advance_deduction, net_amount, created_at')
+              .eq('shop_id', targetShopId)
               .eq('user_id', currentUser.id)
               .eq('month', selectedMonth)
               .order('created_at', { ascending: false });
-            if (targetShopId) q4 = q4.eq('shop_id', targetShopId);
-            res = await q4;
           } else {
             res = fallbackRes;
           }
         }
       }
 
-      const rows = res.error ? [] : res.data || [];
+      if (reqId !== fetchRequestIdRef.current) return;
+
+      if (res.error) {
+        throw res.error;
+      }
+
+      const rows = res.data || [];
       const annotated = rows.map((item) => ({
         ...item,
         payment_method: item.payment_method === 'cash' ? 'cash' : 'transfer',
@@ -410,20 +463,28 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       setDisplaySlips(annotated);
       setPayrollCoverage(null);
     } catch (err) {
+      if (reqId !== fetchRequestIdRef.current) return;
       console.error('Error fetching monthly slips:', err);
+      setLoadError('ไม่สามารถโหลดหลักฐานการจ่ายเงินได้ กรุณาลองใหม่อีกครั้ง');
       setDisplaySlips([]);
     } finally {
-      setLoading(false);
+      if (reqId === fetchRequestIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   const fetchEmployeePayrollData = async (forceRefresh = false) => {
-    const periodKey = getActivePeriodKey();
-    const cacheKey = `${currentUser.id}_${targetShopId || 'all'}_${selectedMonth}_${periodKey}`;
+    if (!currentUser?.id || !targetShopId) return;
 
-    if (targetShopId) {
-      setActiveShopId(targetShopId);
-    }
+    const reqId = ++fetchRequestIdRef.current;
+    const rate = Number(currentUser.salary_rate) || 0;
+    const penaltyRate = Number(currentUser.late_penalty_rate) || 0;
+    const periodKey = getActivePeriodKey();
+    const cacheKey = `${currentUser.id}_${targetShopId}_${selectedMonth}_${periodKey}_${rate}_${penaltyRate}`;
+
+    setActiveShopId(targetShopId);
+    setLoadError('');
 
     if (!forceRefresh && empPayrollCache[cacheKey]) {
       applySummaryState(empPayrollCache[cacheKey]);
@@ -444,60 +505,60 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       const prevMonth = getPrevMonthStr(startDateStr);
       const queryMonths = Array.from(new Set([...(prevMonth ? [prevMonth] : []), ...monthsInRange]));
 
-      let schedQuery = supabase
+      const schedQuery = supabase
         .from('employee_schedules')
         .select('work_date, start_time, end_time, is_off_day')
+        .eq('shop_id', targetShopId)
         .eq('employee_id', currentUser.id)
         .gte('work_date', startDateStr)
         .lte('work_date', endDateStr);
-      if (targetShopId) schedQuery = schedQuery.eq('shop_id', targetShopId);
 
-      let timeQuery = supabase
+      const timeQuery = supabase
         .from('time_entries')
         .select('id, clock_in, clock_out, created_at')
+        .eq('shop_id', targetShopId)
         .eq('user_id', currentUser.id)
         .gte('created_at', startIso)
         .lte('created_at', endIso)
         .order('created_at', { ascending: false });
-      if (targetShopId) timeQuery = timeQuery.eq('shop_id', targetShopId);
 
-      let leaveQuery = supabase
+      const leaveQuery = supabase
         .from('leaves')
         .select('start_date, end_date')
+        .eq('shop_id', targetShopId)
         .eq('user_id', currentUser.id)
         .eq('status', 'approved')
         .gte('created_at', startIso)
         .lte('created_at', endIso);
-      if (targetShopId) leaveQuery = leaveQuery.eq('shop_id', targetShopId);
 
-      let advQuery = supabase
+      const advQuery = supabase
         .from('advances')
         .select('amount')
+        .eq('shop_id', targetShopId)
         .eq('user_id', currentUser.id)
         .eq('status', 'approved')
         .gte('created_at', startIso)
         .lte('created_at', endIso);
-      if (targetShopId) advQuery = advQuery.eq('shop_id', targetShopId);
 
-      let otQuery = supabase
+      const otQuery = supabase
         .from('ot_entries')
         .select('id, ot_date, amount, note, created_at')
+        .eq('shop_id', targetShopId)
         .eq('user_id', currentUser.id)
         .gte('ot_date', startDateStr)
         .lte('ot_date', endDateStr)
         .order('ot_date', { ascending: true })
         .order('created_at', { ascending: true });
-      if (targetShopId) otQuery = otQuery.eq('shop_id', targetShopId);
 
       // ไม่กรอง period เพื่อให้ตรวจช่วงวันที่ทับซ้อน และแสดงหลักฐานการจ่ายทั้งเดือนให้พนักงานเห็นตลอด
       // ไม่ดึง transfer_slip_url (รูปขนาดใหญ่) ออกมาตอนโหลดหน้าแรก ค่อยดึงตอนกดดูหลักฐาน
-      let slipQuery = supabase
+      const slipQuery = supabase
         .from('payrolls')
         .select('id, month, period, gross_amount, ot_amount, late_penalty, advance_deduction, net_amount, payment_method, created_at')
+        .eq('shop_id', targetShopId)
         .eq('user_id', currentUser.id)
         .in('month', queryMonths)
         .order('created_at', { ascending: false });
-      if (targetShopId) slipQuery = slipQuery.eq('shop_id', targetShopId);
 
       // ยิงทั้ง 6 คำสั่งพร้อมกันในรอบเดียว
       const [schedRes, timeRes, leaveRes, advRes, otRes, slipRes] = await Promise.all([
@@ -508,6 +569,30 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         otQuery,
         slipQuery
       ]);
+
+      if (reqId !== fetchRequestIdRef.current) return;
+
+      let hasQueryError = false;
+      if (schedRes.error) {
+        console.error('Error fetching schedules:', schedRes.error);
+        hasQueryError = true;
+      }
+      if (timeRes.error) {
+        console.error('Error fetching time entries:', timeRes.error);
+        hasQueryError = true;
+      }
+      if (leaveRes.error) {
+        console.error('Error fetching leaves:', leaveRes.error);
+        hasQueryError = true;
+      }
+      if (advRes.error) {
+        console.error('Error fetching advances:', advRes.error);
+        hasQueryError = true;
+      }
+      if (otRes.error) {
+        console.error('Error fetching OT entries:', otRes.error);
+        hasQueryError = true;
+      }
 
       const otRows = otRes.error ? [] : otRes.data || [];
 
@@ -525,48 +610,53 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
           // กรณีขาด payment_method อย่างเดียว ลองดึงแบบมี ot_amount
           if (!errMsg.includes('ot_amount')) {
-            let q = supabase
+            fallbackSlipRes = await supabase
               .from('payrolls')
               .select('id, month, period, gross_amount, ot_amount, late_penalty, advance_deduction, net_amount, created_at')
+              .eq('shop_id', targetShopId)
               .eq('user_id', currentUser.id)
               .in('month', queryMonths)
               .order('created_at', { ascending: false });
-            if (targetShopId) q = q.eq('shop_id', targetShopId);
-            fallbackSlipRes = await q;
           }
 
           // กรณีขาด ot_amount อย่างเดียว ลองดึงแบบมี payment_method
           if ((!fallbackSlipRes || fallbackSlipRes.error) && !errMsg.includes('payment_method')) {
-            let q = supabase
+            fallbackSlipRes = await supabase
               .from('payrolls')
               .select('id, month, period, gross_amount, late_penalty, advance_deduction, net_amount, payment_method, created_at')
+              .eq('shop_id', targetShopId)
               .eq('user_id', currentUser.id)
               .in('month', queryMonths)
               .order('created_at', { ascending: false });
-            if (targetShopId) q = q.eq('shop_id', targetShopId);
-            fallbackSlipRes = await q;
           }
 
           // กรณีขาดทั้ง 2 คอลัมน์ หรือลองแล้วติด error อีก -> ถอยกลับไปคอลัมน์พื้นฐาน
           if (!fallbackSlipRes || fallbackSlipRes.error) {
-            let q = supabase
+            const baseSlipRes = await supabase
               .from('payrolls')
               .select('id, month, period, gross_amount, late_penalty, advance_deduction, net_amount, created_at')
+              .eq('shop_id', targetShopId)
               .eq('user_id', currentUser.id)
               .in('month', queryMonths)
               .order('created_at', { ascending: false });
-            if (targetShopId) q = q.eq('shop_id', targetShopId);
-            const baseSlipRes = await q;
-            if (!baseSlipRes.error) slipRows = baseSlipRes.data || [];
+            if (baseSlipRes.error) {
+              console.error('Error fetching payroll slips:', baseSlipRes.error);
+              hasQueryError = true;
+            } else {
+              slipRows = baseSlipRes.data || [];
+            }
           } else {
             slipRows = fallbackSlipRes.data || [];
           }
         } else {
-          throw slipRes.error;
+          console.error('Error fetching payroll slips:', slipRes.error);
+          hasQueryError = true;
         }
       } else {
         slipRows = slipRes.data || [];
       }
+
+      if (reqId !== fetchRequestIdRef.current) return;
 
       slipRows = slipRows.map((item) => ({
         ...item,
@@ -577,9 +667,6 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       (schedRes.data || []).forEach((s) => {
         scheduleMap[s.work_date] = s;
       });
-
-      const rate = Number(currentUser.salary_rate) || 0;
-      const penaltyRate = Number(currentUser.late_penalty_rate) || 0;
 
       // จัดกลุ่ม OT ตามวันที่ (YYYY-MM-DD) เพื่อนำไปแสดงคู่กับประวัติลงเวลาของวันนั้น
       const otByDate = {};
@@ -645,8 +732,8 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         return {
           id: entry.id || `${workDate}_${idx}`,
           workDate,
-          shiftStart: effectiveStart,
-          shiftEnd: effectiveEnd,
+          shiftStart: formatShiftTimeDisplay(effectiveStart),
+          shiftEnd: formatShiftTimeDisplay(effectiveEnd),
           clockIn: clockInStr,
           clockOut: clockOutStr,
           hoursWorked: entryHours,
@@ -723,12 +810,20 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
         remainingUnpaid: remaining
       };
 
-      empPayrollCache[cacheKey] = summary;
+      if (!hasQueryError) {
+        empPayrollCache[cacheKey] = summary;
+      } else {
+        setLoadError('โหลดข้อมูลบางส่วนไม่สมบูรณ์ กรุณากดลองใหม่อีกครั้ง');
+      }
       applySummaryState(summary);
     } catch (err) {
+      if (reqId !== fetchRequestIdRef.current) return;
       console.error('Error fetching employee payroll:', err);
+      setLoadError('เกิดข้อผิดพลาดในการโหลดข้อมูลเงินเดือน กรุณาลองใหม่อีกครั้ง');
     } finally {
-      setLoading(false);
+      if (reqId === fetchRequestIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -737,27 +832,40 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
     setSelectedSlip(slip);
     setShowSlipModal(true);
 
-    if (slip?.id && !slip.transfer_slip_url) {
+    if (slip?.id && !slip.transfer_slip_url && !slip._proofChecked && targetShopId && currentUser?.id) {
+      setLoadingSlipProof(true);
       try {
-        const { data } = await supabase
+        setActiveShopId(targetShopId);
+        const { data, error } = await supabase
           .from('payrolls')
           .select('transfer_slip_url')
           .eq('id', slip.id)
+          .eq('shop_id', targetShopId)
+          .eq('user_id', currentUser.id)
           .single();
 
-        if (data?.transfer_slip_url) {
-          setSelectedSlip((prev) =>
-            prev && prev.id === slip.id ? { ...prev, transfer_slip_url: data.transfer_slip_url } : prev
-          );
-          setDisplaySlips((prev) =>
-            prev.map((s) => (s.id === slip.id ? { ...s, transfer_slip_url: data.transfer_slip_url } : s))
-          );
-          setPaidSlips((prev) =>
-            prev.map((s) => (s.id === slip.id ? { ...s, transfer_slip_url: data.transfer_slip_url } : s))
-          );
-        }
+        if (error) throw error;
+
+        const proofUrl = data?.transfer_slip_url || null;
+        setSelectedSlip((prev) =>
+          prev && prev.id === slip.id
+            ? { ...prev, transfer_slip_url: proofUrl, _proofChecked: true }
+            : prev
+        );
+        setDisplaySlips((prev) =>
+          prev.map((s) =>
+            s.id === slip.id ? { ...s, transfer_slip_url: proofUrl, _proofChecked: true } : s
+          )
+        );
+        setPaidSlips((prev) =>
+          prev.map((s) =>
+            s.id === slip.id ? { ...s, transfer_slip_url: proofUrl, _proofChecked: true } : s
+          )
+        );
       } catch (err) {
         console.error('Error loading payment proof image:', err);
+      } finally {
+        setLoadingSlipProof(false);
       }
     }
   };
@@ -868,6 +976,9 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
   const dailyDateSet = new Set(dailyRecords.map((d) => d.workDate));
   const unmatchedOtEntries = otEntries.filter((ot) => ot.ot_date && !dailyDateSet.has(ot.ot_date));
+
+  const displayShopName =
+    shopInfo?.shop_name || (shopLoadFailed ? 'สาขาหลัก' : 'กำลังโหลดชื่อร้าน...');
 
   const slipsSection = (
     <div className="bg-white p-4 sm:p-5 rounded-3xl border border-gray-100 shadow-sm space-y-3">
@@ -995,6 +1106,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center space-x-3 min-w-0">
                 <button
+                  type="button"
                   onClick={onBack}
                   className="w-10 h-10 bg-white/10 hover:bg-white/20 rounded-2xl flex items-center justify-center transition backdrop-blur-sm cursor-pointer shrink-0"
                 >
@@ -1003,7 +1115,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                 <div className="min-w-0">
                   <h1 className="font-extrabold text-base sm:text-lg leading-tight truncate">ข้อมูลเงินเดือนของฉัน</h1>
                   <p className="text-[11px] sm:text-xs text-emerald-100 font-light truncate">
-                    ชื่อร้าน: {shopInfo?.shop_name || 'กำลังโหลดชื่อร้าน...'}
+                    ชื่อร้าน: {displayShopName}
                   </p>
                 </div>
               </div>
@@ -1036,7 +1148,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                 <Calendar size={15} className="text-emerald-200 shrink-0 ml-1 pointer-events-none" />
               </div>
 
-              <div className="relative min-w-0">
+              <div ref={periodDropdownRef} className="relative min-w-0">
                 <button
                   type="button"
                   onClick={() => setShowPeriodDropdown(!showPeriodDropdown)}
@@ -1114,6 +1226,22 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
         {/* คอนเทนเนอร์หลักตรงกลาง */}
         <div className="max-w-3xl lg:max-w-5xl mx-auto p-4 sm:p-6 space-y-4 sm:space-y-6">
+          {loadError && (
+            <div className="bg-red-50 border border-red-200 text-red-700 rounded-2xl px-4 py-3 text-xs sm:text-sm flex items-center justify-between gap-3">
+              <div className="flex items-center space-x-2 min-w-0">
+                <AlertTriangle size={16} className="shrink-0" />
+                <span className="font-semibold">{loadError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => (selectedPeriod ? fetchEmployeePayrollData(true) : fetchMonthSlipsOnly())}
+                className="px-3 py-1 bg-white hover:bg-red-100 text-red-700 border border-red-200 rounded-xl font-bold text-xs shrink-0 transition cursor-pointer"
+              >
+                ลองใหม่
+              </button>
+            </div>
+          )}
+
           {loading ? (
             <div className="text-center py-16 text-xs sm:text-sm text-gray-400">
               {selectedPeriod
@@ -1166,7 +1294,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                   </p>
                   {isPartTime && incompleteShifts > 0 && (
                     <p className="text-[11px] text-amber-600 font-semibold mt-1">
-                      • มี {incompleteShifts} กะที่ยังไม่ได้ลงเวลาออกงาน (ยังไม่นำมานับชั่วโมง)
+                      - มี {incompleteShifts} กะที่ยังไม่ได้ลงเวลาออกงาน (ยังไม่นำมานับชั่วโมง)
                     </p>
                   )}
                 </div>
@@ -1216,7 +1344,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                           >
                             <div className="min-w-0">
                               <span className="font-bold text-gray-800 block truncate">
-                                • {rec.periodLabel}{' '}
+                                - {rec.periodLabel}{' '}
                                 <span
                                   className={`font-bold ${
                                     recIsCash ? 'text-blue-700' : 'text-emerald-700'
@@ -1402,7 +1530,9 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                   </div>
                   <div className="min-w-0">
                     <span className="text-[10px] sm:text-xs text-gray-400 block font-medium truncate">เบิกล่วงหน้า</span>
-                    <span className="text-sm sm:text-base font-extrabold text-gray-800 font-mono truncate block">฿{advanceAmount}</span>
+                    <span className="text-sm sm:text-base font-extrabold text-gray-800 font-mono truncate block">
+                      ฿{Number(advanceAmount || 0).toLocaleString()}
+                    </span>
                   </div>
                 </div>
 
@@ -1496,7 +1626,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                                 className="flex justify-between items-center gap-2 text-[11px] text-teal-900"
                               >
                                 <span className="truncate">
-                                  • {formatThaiDate(item.ot_date)}
+                                  - {formatThaiDate(item.ot_date)}
                                   {item.note ? ` (${item.note})` : ''}
                                 </span>
                                 <span className="font-mono font-bold text-[#15803d] shrink-0">
@@ -1601,8 +1731,14 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
       {/* MODAL แสดงสลิปโอนเงิน / ใบจ่ายเงินสด + รายละเอียดรายการเงินได้/รายการหัก */}
       {showSlipModal && selectedSlip && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200">
-          <div className="bg-white w-full max-w-md rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col max-h-[88vh] overflow-hidden">
+        <div
+          onClick={() => setShowSlipModal(false)}
+          className="fixed inset-0 bg-black/60 backdrop-blur-sm flex justify-center items-end sm:items-center p-0 sm:p-4 z-50 animate-in fade-in duration-200"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white w-full max-w-md rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col max-h-[88vh] overflow-hidden"
+          >
             <div className="p-4 px-5 border-b flex justify-between items-center gap-2 bg-white shrink-0">
               <div className="min-w-0 text-left">
                 <h3 className="font-bold text-gray-800 text-base sm:text-lg truncate">
@@ -1630,6 +1766,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                   <span>รูปใบแจ้งยอด</span>
                 </button>
                 <button
+                  type="button"
                   onClick={() => setShowSlipModal(false)}
                   className="w-8 h-8 bg-gray-100 hover:bg-gray-200 text-gray-500 rounded-full flex items-center justify-center transition cursor-pointer"
                 >
@@ -1720,7 +1857,12 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                 </div>
               </div>
 
-              {selectedSlip.transfer_slip_url ? (
+              {loadingSlipProof ? (
+                <div className="py-8 flex flex-col items-center justify-center space-y-2 text-xs sm:text-sm text-gray-400 bg-gray-50 rounded-2xl border">
+                  <Loader2 size={22} className="animate-spin text-emerald-600" />
+                  <span>กำลังโหลดรูปหลักฐาน...</span>
+                </div>
+              ) : selectedSlip.transfer_slip_url ? (
                 <div className="border rounded-2xl p-3 bg-gray-50 text-center space-y-2.5">
                   <img
                     src={selectedSlip.transfer_slip_url}
@@ -1758,6 +1900,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
 
             <div className="p-4 bg-gray-50 border-t shrink-0">
               <button
+                type="button"
                 onClick={() => setShowSlipModal(false)}
                 className={`w-full py-3 text-white font-bold rounded-2xl shadow-md transition text-xs sm:text-sm cursor-pointer ${
                   isSelectedCash
@@ -2051,12 +2194,12 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
                     <div className="pt-2 border-t border-gray-100 space-y-1 text-[11px] text-gray-500">
                       {advanceAmount > 0 && (
                         <p>
-                          • ยอดสุทธิรายวันยังไม่หักเงินเบิกล่วงหน้า (฿{advanceAmount.toFixed(2)}) ซึ่งถูกหักรวมในยอดสรุปรอบนี้แล้ว
+                          - ยอดสุทธิรายวันยังไม่หักเงินเบิกล่วงหน้า (฿{advanceAmount.toFixed(2)}) ซึ่งถูกหักรวมในยอดสรุปรอบนี้แล้ว
                         </p>
                       )}
                       {unmatchedOtEntries.length > 0 && (
                         <p className="text-teal-700">
-                          • มีรายการ OT อีก {unmatchedOtEntries.length} รายการในวันที่ไม่มีประวัติลงเวลา (รวมอยู่ในยอดค่าโอทีด้านบนแล้ว)
+                          - มีรายการ OT อีก {unmatchedOtEntries.length} รายการในวันที่ไม่มีประวัติลงเวลา (รวมอยู่ในยอดค่าโอทีด้านบนแล้ว)
                         </p>
                       )}
                     </div>
@@ -2091,6 +2234,7 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
       {/* BOTTOM NAVIGATION BAR */}
       <div className="fixed bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-md sm:max-w-lg bg-white/95 backdrop-blur-md rounded-3xl shadow-xl border border-gray-100 p-1.5 flex justify-around items-center z-30">
         <button
+          type="button"
           onClick={() => (onTabChange ? onTabChange('home') : onBack())}
           className="flex-1 flex flex-col items-center py-1.5 px-4 rounded-2xl transition text-gray-400 hover:text-gray-600 cursor-pointer"
         >
@@ -2098,12 +2242,16 @@ export default function EmployeePayroll({ currentUser, selectedBranch, onBack, o
           <span className="text-[10px] sm:text-xs mt-0.5">หน้าแรก</span>
         </button>
 
-        <button className="flex-1 flex flex-col items-center py-1.5 px-4 rounded-2xl transition bg-emerald-50 text-[#15803d] font-bold cursor-pointer">
+        <button
+          type="button"
+          className="flex-1 flex flex-col items-center py-1.5 px-4 rounded-2xl transition bg-emerald-50 text-[#15803d] font-bold cursor-pointer"
+        >
           <Wallet size={22} className="text-[#15803d]" />
           <span className="text-[10px] sm:text-xs mt-0.5">เงินเดือน</span>
         </button>
 
         <button
+          type="button"
           onClick={() => (onTabChange ? onTabChange('profile') : onBack())}
           className="flex-1 flex flex-col items-center py-1.5 px-4 rounded-2xl transition text-gray-400 hover:text-gray-600 cursor-pointer"
         >
