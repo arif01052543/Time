@@ -12,33 +12,62 @@ export default function CheckInCameraModal({
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
+  const cameraRequestIdRef = useRef(0);
+  const isOpenRef = useRef(isOpen);
 
   const [capturedDataUrl, setCapturedDataUrl] = useState(null);
   const [cameraError, setCameraError] = useState('');
+  const [cameraReady, setCameraReady] = useState(false);
   const [facingMode, setFacingMode] = useState('user'); // 'user' กล้องหน้า | 'environment' กล้องหลัง
   const [uploading, setUploading] = useState(false);
 
+  useEffect(() => {
+    isOpenRef.current = isOpen;
+  }, [isOpen]);
+
   const stopCamera = () => {
+    cameraRequestIdRef.current += 1;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraReady(false);
   };
 
   const startCamera = async (mode = facingMode) => {
     stopCamera();
+    const reqId = ++cameraRequestIdRef.current;
     setCameraError('');
     setCapturedDataUrl(null);
+    setCameraReady(false);
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError('เบราว์เซอร์ไม่รองรับการเปิดกล้อง หรือไม่ได้เชื่อมต่อผ่าน HTTPS');
+      return;
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: mode, width: { ideal: 720 }, height: { ideal: 960 } },
         audio: false
       });
+
+      // ถ้า Modal ถูกปิดหรือมีการสลับกล้องใหม่ไปแล้วระหว่างรอ ให้ปิด stream นี้ทิ้งทันที
+      if (!isOpenRef.current || reqId !== cameraRequestIdRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
       streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
+        videoRef.current.play?.().catch(() => {});
       }
     } catch (err) {
+      if (reqId !== cameraRequestIdRef.current) return;
       console.error('Camera error:', err);
       setCameraError('ไม่สามารถเปิดกล้องได้ กรุณาอนุญาตสิทธิ์การใช้กล้องบนเบราว์เซอร์');
     }
@@ -49,6 +78,8 @@ export default function CheckInCameraModal({
       startCamera(facingMode);
     } else {
       stopCamera();
+      setCapturedDataUrl(null);
+      setUploading(false);
     }
     return () => stopCamera();
   }, [isOpen, facingMode]);
@@ -58,10 +89,10 @@ export default function CheckInCameraModal({
   const handleCapture = () => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
-    if (!video || !canvas) return;
+    if (!video || !canvas || !cameraReady || !video.videoWidth || !video.videoHeight) return;
 
-    const w = video.videoWidth || 640;
-    const h = video.videoHeight || 480;
+    const w = video.videoWidth;
+    const h = video.videoHeight;
     canvas.width = w;
     canvas.height = h;
 
@@ -90,7 +121,7 @@ export default function CheckInCameraModal({
   };
 
   const handleConfirm = async () => {
-    if (!capturedDataUrl) return;
+    if (!capturedDataUrl || uploading) return;
     setUploading(true);
     try {
       await onConfirmPhoto(capturedDataUrl);
@@ -115,8 +146,9 @@ export default function CheckInCameraModal({
           </div>
           <button
             type="button"
+            disabled={uploading}
             onClick={onClose}
-            className="w-8 h-8 bg-white/15 hover:bg-white/25 rounded-full flex items-center justify-center cursor-pointer shrink-0 transition"
+            className="w-8 h-8 bg-white/15 hover:bg-white/25 disabled:opacity-50 rounded-full flex items-center justify-center cursor-pointer shrink-0 transition"
           >
             <X size={16} />
           </button>
@@ -144,8 +176,19 @@ export default function CheckInCameraModal({
                 autoPlay
                 playsInline
                 muted
+                onLoadedMetadata={(e) => {
+                  if (e.currentTarget.videoWidth > 0) setCameraReady(true);
+                }}
+                onCanPlay={(e) => {
+                  if (e.currentTarget.videoWidth > 0) setCameraReady(true);
+                }}
                 className={`w-full h-full object-cover ${facingMode === 'user' ? '-scale-x-100' : ''}`}
               />
+              {!cameraReady && (
+                <div className="absolute inset-0 flex items-center justify-center bg-black/50 text-white text-xs font-semibold">
+                  กำลังเปิดกล้อง...
+                </div>
+              )}
               <button
                 type="button"
                 onClick={() => setFacingMode(facingMode === 'user' ? 'environment' : 'user')}
@@ -165,11 +208,11 @@ export default function CheckInCameraModal({
             <button
               type="button"
               onClick={handleCapture}
-              disabled={!!cameraError}
+              disabled={!!cameraError || !cameraReady}
               className="w-full py-3.5 bg-[#15803d] hover:bg-emerald-800 disabled:bg-gray-300 text-white font-bold rounded-2xl shadow-lg flex items-center justify-center space-x-2 text-sm cursor-pointer active:scale-95 transition"
             >
               <Camera size={18} className="shrink-0" />
-              <span>กดถ่ายรูป</span>
+              <span>{cameraReady ? 'กดถ่ายรูป' : 'กำลังเตรียมกล้อง...'}</span>
             </button>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -177,7 +220,7 @@ export default function CheckInCameraModal({
                 type="button"
                 onClick={() => startCamera(facingMode)}
                 disabled={uploading}
-                className="py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 cursor-pointer transition"
+                className="py-3 bg-gray-100 hover:bg-gray-200 disabled:opacity-50 text-gray-700 font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 cursor-pointer transition"
               >
                 <RotateCcw size={16} className="shrink-0" />
                 <span>ถ่ายใหม่</span>
@@ -186,7 +229,7 @@ export default function CheckInCameraModal({
                 type="button"
                 onClick={handleConfirm}
                 disabled={uploading}
-                className="py-3 bg-[#15803d] hover:bg-emerald-800 text-white font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 shadow-md cursor-pointer transition"
+                className="py-3 bg-[#15803d] hover:bg-emerald-800 disabled:bg-gray-400 text-white font-bold rounded-2xl text-xs sm:text-sm flex items-center justify-center space-x-1.5 shadow-md cursor-pointer transition"
               >
                 <CheckCircle2 size={16} className="shrink-0" />
                 <span>{uploading ? 'กำลังบันทึก...' : 'ใช้รูปนี้ & ลงเวลา'}</span>
