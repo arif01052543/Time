@@ -23,6 +23,25 @@ import {
 } from './scheduleHelpers';
 import { downloadDataUrl } from '../payroll/payrollHelpers';
 
+const THAI_WEEKDAYS = ['จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์', 'อาทิตย์'];
+
+const normalizeOffDayFull = (val) => {
+  if (!val || val === 'ไม่มีวันหยุด' || val === 'ตามตารางกะ') return 'ไม่มีวันหยุด';
+  const clean = String(val).trim().replace(/^วัน/, '');
+  return THAI_WEEKDAYS.includes(clean) ? `วัน${clean}` : 'ไม่มีวันหยุด';
+};
+
+const normalizeOffDayShort = (val) => {
+  if (!val || val === 'ไม่มีวันหยุด' || val === 'ตามตารางกะ') return 'ไม่มีวันหยุด';
+  const clean = String(val).trim().replace(/^วัน/, '');
+  return THAI_WEEKDAYS.includes(clean) ? clean : 'ไม่มีวันหยุด';
+};
+
+const normalizeTimeHHmm = (val, fallback) => {
+  if (typeof val !== 'string' || !val.includes(':')) return fallback;
+  return val.trim().slice(0, 5);
+};
+
 export default function ScheduleSummaryTab({
   selectedBranch,
   summaryMonth,
@@ -36,6 +55,7 @@ export default function ScheduleSummaryTab({
   onOpenEmpModeModal,
   onSelectCell,
   onGoToTemplates,
+  onBranchUpdated,
   onReload
 }) {
   const [exportingImage, setExportingImage] = useState(false);
@@ -47,25 +67,28 @@ export default function ScheduleSummaryTab({
   // สถานะ Popup ตัวอย่างรูปตารางกะก่อนดาวน์โหลด
   const [previewScheduleImage, setPreviewScheduleImage] = useState(null);
 
-  // ค่าเริ่มต้น: เปิดโหมดกะไม่คงที่ (จัดตามตารางกะ) ยกเว้นร้านที่ตั้งค่าเป็น false ไว้แล้ว
-  const getInitialFlexibleMode = (branch) => {
-    if (branch?.default_flexible_shift === false) return false;
-    return true;
-  };
+  // ค่าเริ่มต้น: ปิดโหมดกะไม่คงที่ (ใช้กะคงที่ตามหน้าตั้งค่า) ยกเว้นร้านที่บันทึกเปิดไว้เป็น true
+  const getInitialFlexibleMode = (branch) => branch?.default_flexible_shift === true;
 
-  // ตั้งค่ารูปแบบกะทั้งร้าน (เปิดกางไว้เป็นค่าเริ่มต้น)
-  const [showShopModeBox, setShowShopModeBox] = useState(true);
+  // ตั้งค่ารูปแบบกะทั้งร้าน (พับเก็บไว้เป็นค่าเริ่มต้น กดปุ่ม "ตั้งค่า" เมื่อต้องการแก้ไข)
+  const [showShopModeBox, setShowShopModeBox] = useState(false);
   const [shopDefaultFlexible, setShopDefaultFlexible] = useState(() => getInitialFlexibleMode(selectedBranch));
-  const [shopDefaultStart, setShopDefaultStart] = useState(selectedBranch?.default_work_start || '16:00');
-  const [shopDefaultEnd, setShopDefaultEnd] = useState(selectedBranch?.default_work_end || '00:00');
-  const [shopDefaultOffDay, setShopDefaultOffDay] = useState(selectedBranch?.default_off_day || 'ไม่มีวันหยุด');
+  const [shopDefaultStart, setShopDefaultStart] = useState(() =>
+    normalizeTimeHHmm(selectedBranch?.default_work_start, '16:00')
+  );
+  const [shopDefaultEnd, setShopDefaultEnd] = useState(() =>
+    normalizeTimeHHmm(selectedBranch?.default_work_end, '00:00')
+  );
+  const [shopDefaultOffDay, setShopDefaultOffDay] = useState(() =>
+    normalizeOffDayFull(selectedBranch?.default_off_day)
+  );
   const [savingShopMode, setSavingShopMode] = useState(false);
 
   useEffect(() => {
     setShopDefaultFlexible(getInitialFlexibleMode(selectedBranch));
-    setShopDefaultStart(selectedBranch?.default_work_start || '16:00');
-    setShopDefaultEnd(selectedBranch?.default_work_end || '00:00');
-    setShopDefaultOffDay(selectedBranch?.default_off_day || 'ไม่มีวันหยุด');
+    setShopDefaultStart(normalizeTimeHHmm(selectedBranch?.default_work_start, '16:00'));
+    setShopDefaultEnd(normalizeTimeHHmm(selectedBranch?.default_work_end, '00:00'));
+    setShopDefaultOffDay(normalizeOffDayFull(selectedBranch?.default_off_day));
   }, [selectedBranch]);
 
   const handleApplyShopWideShiftMode = async (e) => {
@@ -73,24 +96,32 @@ export default function ScheduleSummaryTab({
     if (!selectedBranch?.id) return;
     setSavingShopMode(true);
     try {
+      const cleanStart = normalizeTimeHHmm(shopDefaultStart, '16:00');
+      const cleanEnd = normalizeTimeHHmm(shopDefaultEnd, '00:00');
+      const fullOffDay = normalizeOffDayFull(shopDefaultOffDay);
+      const shortOffDay = normalizeOffDayShort(shopDefaultOffDay);
+
+      const shopPayload = {
+        default_flexible_shift: shopDefaultFlexible,
+        default_work_start: cleanStart,
+        default_work_end: cleanEnd,
+        default_off_day: fullOffDay
+      };
+
       const { error: shopErr } = await supabase
         .from('shops')
-        .update({
-          default_flexible_shift: shopDefaultFlexible,
-          default_work_start: shopDefaultStart,
-          default_work_end: shopDefaultEnd,
-          default_off_day: shopDefaultOffDay
-        })
+        .update(shopPayload)
         .eq('id', selectedBranch.id);
       if (shopErr) throw shopErr;
 
+      // users.off_day เก็บแบบไม่มีคำว่า "วัน" ให้ตรงกับหน้า Settings และข้อความ "หยุดทุกวัน..."
       const empUpdatePayload = shopDefaultFlexible
         ? { is_flexible_shift: true, off_day: 'ตามตารางกะ' }
         : {
             is_flexible_shift: false,
-            work_start: shopDefaultStart,
-            work_end: shopDefaultEnd,
-            off_day: shopDefaultOffDay
+            work_start: cleanStart,
+            work_end: cleanEnd,
+            off_day: shortOffDay
           };
 
       const { error: empErr } = await supabase
@@ -111,10 +142,19 @@ export default function ScheduleSummaryTab({
           .lte('work_date', `${summaryMonth}-${lastDay}`);
       }
 
+      setShopDefaultStart(cleanStart);
+      setShopDefaultEnd(cleanEnd);
+      setShopDefaultOffDay(fullOffDay);
+      setShowShopModeBox(false);
+
+      if (onBranchUpdated) {
+        onBranchUpdated({ ...selectedBranch, ...shopPayload });
+      }
+
       alert(
         shopDefaultFlexible
           ? 'ตั้งค่าทั้งร้านเป็น "กะไม่คงที่ (จัดตารางกะ)" เรียบร้อยแล้ว!'
-          : `ตั้งค่าทั้งร้านเป็น "กะคงที่ตลอด (${shopDefaultStart}-${shopDefaultEnd} | หยุด: ${shopDefaultOffDay})" เรียบร้อยแล้ว!`
+          : `ตั้งค่าทั้งร้านเป็น "กะคงที่ตลอด (${cleanStart}-${cleanEnd} | หยุด: ${fullOffDay})" เรียบร้อยแล้ว!`
       );
       onReload();
     } catch (err) {
@@ -264,16 +304,12 @@ export default function ScheduleSummaryTab({
                   <select
                     value={shopDefaultOffDay}
                     onChange={(e) => setShopDefaultOffDay(e.target.value)}
-                    className="w-full max-w-full min-w-0 p-2.5 border rounded-xl bg-gray-50 font-bold box-border"
+                    className="w-full max-w-full min-w-0 p-2.5 border rounded-xl bg-gray-50 font-bold box-border cursor-pointer"
                   >
                     <option value="ไม่มีวันหยุด">ไม่มีวันหยุด</option>
-                    <option value="จันทร์">จันทร์</option>
-                    <option value="อังคาร">อังคาร</option>
-                    <option value="พุธ">พุธ</option>
-                    <option value="พฤหัสบดี">พฤหัสบดี</option>
-                    <option value="ศุกร์">ศุกร์</option>
-                    <option value="เสาร์">เสาร์</option>
-                    <option value="อาทิตย์">อาทิตย์</option>
+                    {THAI_WEEKDAYS.map((day) => (
+                      <option key={day} value={`วัน${day}`}>วัน{day}</option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -498,6 +534,11 @@ export default function ScheduleSummaryTab({
                     else if (cell.status === 'work' || cell.status === 'fixed_work') workCount++;
                   });
 
+                  const empOffDayShort =
+                    emp.off_day && emp.off_day !== 'ไม่มีวันหยุด'
+                      ? String(emp.off_day).replace(/^วัน/, '')
+                      : '';
+
                   return (
                     <tr key={emp.id} className="border-b hover:bg-gray-50/70">
                       {/* ช่องชื่อพนักงาน (ปรับตามสถานะยุบ/ขยาย) */}
@@ -540,13 +581,13 @@ export default function ScheduleSummaryTab({
                               <span>
                                 {emp.is_flexible_shift
                                   ? '⚙ กะไม่คงที่'
-                                  : `⚙ คงที่ ${emp.work_start || '16:00'}-${emp.work_end || '00:00'}`}
+                                  : `⚙ คงที่ ${normalizeTimeHHmm(emp.work_start, shopDefaultStart)}-${normalizeTimeHHmm(emp.work_end, shopDefaultEnd)}`}
                               </span>
                             </button>
 
-                            {!emp.is_flexible_shift && emp.off_day && emp.off_day !== 'ไม่มีวันหยุด' && (
+                            {!emp.is_flexible_shift && empOffDayShort && (
                               <span className="text-[9px] text-red-500 font-semibold block mt-0.5">
-                                หยุดทุกวัน{emp.off_day}
+                                หยุดทุกวัน{empOffDayShort}
                               </span>
                             )}
                           </>

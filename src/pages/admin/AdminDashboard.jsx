@@ -404,6 +404,7 @@ export default function AdminDashboard({ currentUser, selectedBranch, onSwitchBr
       <AdminSchedules
         selectedBranch={branchInfo}
         onBack={handleBackSubView}
+        onBranchUpdated={(updated) => setBranchInfo(updated)}
       />
     );
   }

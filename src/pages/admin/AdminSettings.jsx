@@ -1,12 +1,31 @@
 import React, { useState, useEffect } from 'react';
 import { supabase, setActiveShopId } from '../../services/supabaseClient';
-import { 
-  ArrowLeft, Store, Clock, MapPin, Search, 
+import {
+  ArrowLeft, Store, Clock, MapPin, Search,
   Locate, Save, CheckCircle2, RotateCcw,
   Home, Users, Calculator, Settings,
   ShieldCheck, Lock, User, Key, AlertCircle, Camera,
   Trash2, ShieldAlert, Calendar
 } from 'lucide-react';
+
+const THAI_WEEKDAYS = ['จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์', 'อาทิตย์'];
+
+const normalizeOffDayFull = (val) => {
+  if (!val || val === 'ไม่มีวันหยุด' || val === 'ตามตารางกะ') return 'ไม่มีวันหยุด';
+  const clean = String(val).trim().replace(/^วัน/, '');
+  return THAI_WEEKDAYS.includes(clean) ? `วัน${clean}` : 'ไม่มีวันหยุด';
+};
+
+const normalizeOffDayShort = (val) => {
+  if (!val || val === 'ไม่มีวันหยุด' || val === 'ตามตารางกะ') return 'ไม่มีวันหยุด';
+  const clean = String(val).trim().replace(/^วัน/, '');
+  return THAI_WEEKDAYS.includes(clean) ? clean : 'ไม่มีวันหยุด';
+};
+
+const normalizeTimeHHmm = (val, fallback) => {
+  if (typeof val !== 'string' || !val.includes(':')) return fallback;
+  return val.trim().slice(0, 5);
+};
 
 export default function AdminSettings({ currentUser, selectedBranch, onBack, onTabChange, onBranchUpdated }) {
   const getLocalMonthStr = () => {
@@ -28,7 +47,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
   const [shopName, setShopName] = useState('ร้านตัวอย่าง สาขา1');
   const [workStart, setWorkStart] = useState('16:00');
   const [workEnd, setWorkEnd] = useState('00:00');
-  const [offDay, setOffDay] = useState('วันพุธ');
+  const [offDay, setOffDay] = useState('ไม่มีวันหยุด');
   const [latitude, setLatitude] = useState(6.8202259);
   const [longitude, setLongitude] = useState(101.2804537);
   const [radiusMeters, setRadiusMeters] = useState(100);
@@ -65,7 +84,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
     if (currentUser) {
       setAdminUsername(currentUser.name || currentUser.id_card_last4 || '');
     }
-  }, [selectedBranch, currentUser]);
+  }, [selectedBranch?.id, currentUser]);
 
   const fetchShopSettings = async () => {
     setLoading(true);
@@ -81,9 +100,9 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
 
       if (data) {
         setShopName(data.shop_name || selectedBranch.shop_name || 'ร้านตัวอย่าง สาขา1');
-        setWorkStart(data.default_work_start || '16:00');
-        setWorkEnd(data.default_work_end || '00:00');
-        setOffDay(data.default_off_day || 'วันพุธ');
+        setWorkStart(normalizeTimeHHmm(data.default_work_start, '16:00'));
+        setWorkEnd(normalizeTimeHHmm(data.default_work_end, '00:00'));
+        setOffDay(normalizeOffDayFull(data.default_off_day));
         setLatitude(data.latitude || 6.8202259);
         setLongitude(data.longitude || 101.2804537);
         setRadiusMeters(data.radius_meters || 100);
@@ -142,11 +161,16 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
   const handleSaveSettings = async () => {
     setSaving(true);
     try {
+      const cleanStart = normalizeTimeHHmm(workStart, '16:00');
+      const cleanEnd = normalizeTimeHHmm(workEnd, '00:00');
+      const fullOffDay = normalizeOffDayFull(offDay);
+      const shortOffDay = normalizeOffDayShort(offDay);
+
       const payload = {
         shop_name: shopName,
-        default_work_start: workStart,
-        default_work_end: workEnd,
-        default_off_day: offDay,
+        default_work_start: cleanStart,
+        default_work_end: cleanEnd,
+        default_off_day: fullOffDay,
         latitude: parseFloat(latitude) || 0,
         longitude: parseFloat(longitude) || 0,
         radius_meters: parseFloat(radiusMeters) || 100,
@@ -162,19 +186,22 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
           .eq('id', shopId);
         if (error) throw error;
 
-        // ซิงก์เวลาทำงานมาตรฐานให้พนักงานโหมด "กะคงที่" ในร้านด้วย
-        const cleanOffDay = offDay.replace('วัน', '');
+        // ซิงก์เวลาทำงานมาตรฐานให้พนักงานโหมด "กะคงที่" ในร้านด้วย (users.off_day เก็บแบบไม่มีคำว่า "วัน")
         await supabase
           .from('users')
           .update({
-            work_start: workStart,
-            work_end: workEnd,
-            off_day: offDay === 'ไม่มีวันหยุด' ? 'ไม่มีวันหยุด' : cleanOffDay
+            work_start: cleanStart,
+            work_end: cleanEnd,
+            off_day: shortOffDay
           })
           .eq('shop_id', shopId)
           .eq('role', 'employee')
           .eq('is_flexible_shift', false);
       }
+
+      setWorkStart(cleanStart);
+      setWorkEnd(cleanEnd);
+      setOffDay(fullOffDay);
 
       if (onBranchUpdated) {
         onBranchUpdated({ ...selectedBranch, ...payload });
@@ -406,7 +433,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
 
   return (
     <div className="min-h-screen w-full bg-gray-50 flex flex-col relative overflow-x-hidden">
-      
+
       {/* POPUP แจ้งเตือนบันทึกสำเร็จกลางหน้าจอ */}
       {popupModal.show && (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in duration-150">
@@ -435,7 +462,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
 
       {/* ส่วนเนื้อหาหลัก */}
       <div className="flex-1 pb-24 w-full">
-        
+
         {/* Header เต็มจอ 100% */}
         <div className="bg-[#15803d] px-4 py-4 sm:px-6 sm:py-5 lg:px-8 text-white rounded-b-[28px] sm:rounded-b-[36px] shadow-md sticky top-0 z-20 w-full">
           <div className="w-full max-w-7xl mx-auto flex items-center space-x-3 text-left">
@@ -461,7 +488,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
 
           {/* ==================== คอลัมน์ซ้าย: ข้อมูลสาขา + เวลาทำงาน ==================== */}
           <div className="space-y-4 sm:space-y-6 w-full min-w-0">
-            
+
             {/* CARD 1: ข้อมูลสาขา & การตั้งค่ากล้องเช็คอิน */}
             <div className="bg-white rounded-3xl p-4 sm:p-5 shadow-sm border border-gray-100 space-y-4 overflow-hidden box-border">
               <div className="flex items-center space-x-2.5 text-gray-800 font-extrabold text-sm sm:text-base border-b border-gray-50 pb-2.5">
@@ -555,13 +582,9 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
                   className="w-full max-w-full min-w-0 box-border block p-2.5 sm:p-3 border border-gray-200 rounded-xl bg-gray-50 focus:bg-white focus:outline-none focus:border-emerald-600 text-xs sm:text-sm font-medium text-gray-800 cursor-pointer"
                 >
                   <option value="ไม่มีวันหยุด">ไม่มีวันหยุด</option>
-                  <option value="วันจันทร์">วันจันทร์</option>
-                  <option value="วันอังคาร">วันอังคาร</option>
-                  <option value="วันพุธ">วันพุธ</option>
-                  <option value="วันพฤหัสบดี">วันพฤหัสบดี</option>
-                  <option value="วันศุกร์">วันศุกร์</option>
-                  <option value="วันเสาร์">วันเสาร์</option>
-                  <option value="วันอาทิตย์">วันอาทิตย์</option>
+                  {THAI_WEEKDAYS.map((day) => (
+                    <option key={day} value={`วัน${day}`}>วัน{day}</option>
+                  ))}
                 </select>
               </div>
             </div>
@@ -569,7 +592,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
 
           {/* ==================== คอลัมน์ขวา: พิกัด GPS + บัญชีผู้ใช้งาน + Danger Zone ==================== */}
           <div className="space-y-4 sm:space-y-6 w-full min-w-0">
-            
+
             {/* CARD 3: พิกัดลงเวลา (GPS) */}
             <div className="bg-white rounded-3xl p-4 sm:p-5 shadow-sm border border-gray-100 space-y-3.5 overflow-hidden box-border">
               <div className="flex flex-wrap justify-between items-center gap-2 border-b border-gray-50 pb-2.5">
@@ -882,7 +905,7 @@ export default function AdminSettings({ currentUser, selectedBranch, onBack, onT
                         className="w-full min-w-0 max-w-full box-border block p-2.5 border border-red-200 rounded-xl bg-red-50/40 focus:bg-white focus:outline-none focus:border-red-600 font-mono font-bold text-center tracking-widest uppercase text-red-700"
                       />
                       <p className="text-[10px] text-gray-400 text-center pt-0.5">
-                        • เมื่อกดยืนยันแล้ว ข้อมูลที่เลือกจะถูกลบถาวรและไม่สามารถกู้คืนได้
+                        เมื่อกดยืนยันแล้ว ข้อมูลที่เลือกจะถูกลบถาวรและไม่สามารถกู้คืนได้
                       </p>
                     </div>
 
